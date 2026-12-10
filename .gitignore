@@ -1,0 +1,8 @@
+cd ~/agente-RAG
+cat << 'EOF' > .gitignore
+.env
+.venv/
+db/
+__pycache__/
+*.pyc
+EOF
