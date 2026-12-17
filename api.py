@@ -8,15 +8,21 @@ from motor import responder, limpar_historico
 
 load_dotenv()
 
+# --- Configurações Meta Cloud API (mantidas como fallback) ---
 WHATSAPP_TOKEN = os.getenv("WHATSAPP_TOKEN", "")
 WHATSAPP_PHONE_NUMBER_ID = os.getenv("WHATSAPP_PHONE_NUMBER_ID", "")
 WEBHOOK_VERIFY_TOKEN = os.getenv("WEBHOOK_VERIFY_TOKEN", "meu_token_secreto")
 WHATSAPP_API_VERSION = os.getenv("WHATSAPP_API_VERSION", "v25.0")
 
+# --- Configurações Evolution API (Docker local) ---
+EVOLUTION_URL = os.getenv("EVOLUTION_URL", "http://localhost:8080").rstrip("/")
+EVOLUTION_API_KEY = os.getenv("EVOLUTION_API_KEY", "agente-rag-chave-2026")
+EVOLUTION_INSTANCE = os.getenv("EVOLUTION_INSTANCE", "agente-rag")
+
 app = FastAPI(
     title="API Agente Universal RAG",
-    description="Backend do agente pronto para WhatsApp e integrações externas.",
-    version="1.0.0",
+    description="Backend do agente pronto para WhatsApp (Evolution API / Meta) e integrações externas.",
+    version="1.1.0",
 )
 
 
@@ -33,6 +39,9 @@ def normalizar_numero_br(telefone: str) -> str:
     return digitos
 
 
+# =========================================================
+# META CLOUD API (mantida sem alterações)
+# =========================================================
 def enviar_mensagem_whatsapp(telefone_destino: str, texto: str):
     """Envia a resposta de volta ao cliente pela WhatsApp Cloud API (Meta)."""
     telefone_destino = normalizar_numero_br(telefone_destino)
@@ -66,7 +75,7 @@ def enviar_mensagem_whatsapp(telefone_destino: str, texto: str):
 
 
 def processar_e_responder_whatsapp(telefone: str, texto_cliente: str):
-    """Roda em segundo plano: consulta o agente e devolve no WhatsApp."""
+    """Roda em segundo plano: consulta o agente e devolve pela Meta."""
     try:
         sessao = normalizar_numero_br(telefone)
         resultado = responder(session_id=sessao, pergunta=texto_cliente)
@@ -75,6 +84,61 @@ def processar_e_responder_whatsapp(telefone: str, texto_cliente: str):
         print(f"[ERRO NO MOTOR RAG -> {telefone}]: {erro}")
 
 
+# =========================================================
+# EVOLUTION API (Docker local)
+# =========================================================
+def extrair_texto_evolution(msg: dict) -> str:
+    """Extrai texto de mensagens comuns, respostas ou mensagens temporárias."""
+    if not isinstance(msg, dict):
+        return ""
+    if "ephemeralMessage" in msg:
+        msg = msg["ephemeralMessage"].get("message", {}) or {}
+    if "viewOnceMessage" in msg:
+        msg = msg["viewOnceMessage"].get("message", {}) or {}
+
+    return (
+        msg.get("conversation")
+        or msg.get("extendedTextMessage", {}).get("text")
+        or ""
+    ).strip()
+
+
+def enviar_mensagem_evolution(destino: str, texto: str):
+    """Envia a resposta de volta ao cliente pela Evolution API."""
+    url = f"{EVOLUTION_URL}/message/sendText/{EVOLUTION_INSTANCE}"
+    headers = {
+        "apikey": EVOLUTION_API_KEY,
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "number": destino,
+        "text": texto,
+    }
+    try:
+        resp = httpx.post(url, headers=headers, json=payload, timeout=30)
+        resp.raise_for_status()
+        print(f"[EVOLUTION ENVIADO -> {destino}] OK")
+    except httpx.HTTPStatusError as erro:
+        print(
+            f"[ERRO EVOLUTION -> {destino}]: "
+            f"{erro.response.status_code} - {erro.response.text}"
+        )
+    except Exception as erro:
+        print(f"[ERRO INTERNO EVOLUTION -> {destino}]: {erro}")
+
+
+def processar_e_responder_evolution(destino_jid: str, sessao: str, texto_cliente: str):
+    """Roda em segundo plano: consulta o motor RAG e devolve pela Evolution API."""
+    try:
+        resultado = responder(session_id=sessao, pergunta=texto_cliente)
+        enviar_mensagem_evolution(destino_jid, resultado["resposta"])
+    except Exception as erro:
+        print(f"[ERRO NO MOTOR RAG (EVOLUTION) -> {sessao}]: {erro}")
+
+
+# =========================================================
+# ROTAS GERAIS
+# =========================================================
 @app.get("/health")
 def status():
     return {"status": "online"}
@@ -98,6 +162,9 @@ def resetar_conversa(telefone: str):
     return {"status": f"Histórico de {telefone} limpo."}
 
 
+# =========================================================
+# WEBHOOK META
+# =========================================================
 @app.get("/webhook/whatsapp")
 def verificar_webhook(
     hub_mode: str = Query(default="", alias="hub.mode"),
@@ -112,7 +179,7 @@ def verificar_webhook(
 
 @app.post("/webhook/whatsapp")
 async def receber_webhook(payload: dict, background_tasks: BackgroundTasks):
-    """Recebe mensagens reais do WhatsApp e processa sem travar o webhook."""
+    """Recebe mensagens reais do WhatsApp (Meta) e processa sem travar o webhook."""
     try:
         entrada = payload.get("entry", [{}])[0]
         mudanca = entrada.get("changes", [{}])[0].get("value", {})
@@ -134,5 +201,59 @@ async def receber_webhook(payload: dict, background_tasks: BackgroundTasks):
     except Exception as erro:
         print(f"[ERRO NO PAYLOAD DO WEBHOOK]: {erro}")
 
-    # Sempre retorna 200 OK imediato para a Meta não reenviar a mensagem
+    return {"status": "recebido"}
+
+
+# =========================================================
+# WEBHOOK EVOLUTION API
+# =========================================================
+@app.post("/webhook/evolution")
+async def receber_webhook_evolution(payload: dict, background_tasks: BackgroundTasks):
+    """Recebe eventos da Evolution API e processa em segundo plano."""
+    try:
+        evento = str(payload.get("event", "")).lower()
+        if evento not in ("messages.upsert", "messages_upsert"):
+            return {"status": "ignorado"}
+
+        data = payload.get("data", {})
+        if isinstance(data, list):
+            data = data[0] if data else {}
+
+        key = data.get("key", {})
+        remote_jid = key.get("remoteJid", "")
+
+        # Ignora mensagens do próprio bot, grupos e status
+        if (
+            key.get("fromMe")
+            or not remote_jid
+            or remote_jid.endswith("@g.us")
+            or remote_jid == "status@broadcast"
+        ):
+            return {"status": "ignorado"}
+
+        # Trata contas com ID @lid usando remoteJidAlt quando disponível
+        jid_real = (
+            key.get("remoteJidAlt")
+            if remote_jid.endswith("@lid") and key.get("remoteJidAlt")
+            else remote_jid
+        )
+
+        texto = extrair_texto_evolution(data.get("message", {}))
+        if not texto:
+            return {"status": "sem_texto"}
+
+        numero_bruto = jid_real.split("@")[0]
+        sessao = (
+            normalizar_numero_br(numero_bruto)
+            if numero_bruto.isdigit()
+            else numero_bruto
+        )
+
+        print(f"[EVOLUTION RECEBIDO <- {sessao} ({jid_real})]: {texto}")
+        background_tasks.add_task(
+            processar_e_responder_evolution, jid_real, sessao, texto
+        )
+    except Exception as erro:
+        print(f"[ERRO NO WEBHOOK EVOLUTION]: {erro}")
+
     return {"status": "recebido"}
