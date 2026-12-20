@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+.git/
+.env
+db/
+base/
+dados/
+evolution/
+estado_atendimento.json

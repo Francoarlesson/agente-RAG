@@ -1,0 +1,108 @@
+services:
+  evolution-api:
+    container_name: evolution_api
+    image: evoapicloud/evolution-api:v2.3.8
+    restart: always
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      - SERVER_URL=http://localhost:8080
+      - AUTHENTICATION_API_KEY=${EVOLUTION_API_KEY:-agente-rag-chave-2026}
+      - DATABASE_ENABLED=true
+      - DATABASE_PROVIDER=postgresql
+      - DATABASE_CONNECTION_URI=postgresql://${POSTGRES_USER:-evolution}:${POSTGRES_PASSWORD:-evolution123}@postgres:5432/${POSTGRES_DB:-evolution}?schema=public
+      - DATABASE_CONNECTION_CLIENT_NAME=evolution_exchange
+      - CACHE_REDIS_ENABLED=true
+      - CACHE_REDIS_URI=redis://redis:6379/1
+      - CACHE_REDIS_PREFIX_KEY=evolution
+      - CACHE_LOCAL_ENABLED=false
+      - DEL_INSTANCE=false
+      - TZ=America/Sao_Paulo
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    volumes:
+      - evolution_instances:/evolution/instances
+    networks:
+      - rede_agente
+
+  postgres:
+    container_name: evolution_postgres
+    image: postgres:15-alpine
+    restart: always
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER:-evolution}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-evolution123}
+      - POSTGRES_DB=${POSTGRES_DB:-evolution}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - evolution_postgres_data:/var/lib/postgresql/data
+    networks:
+      - rede_agente
+
+  redis:
+    container_name: evolution_redis
+    image: redis:7-alpine
+    restart: always
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - evolution_redis_data:/data
+    networks:
+      - rede_agente
+
+  agente_api:
+    container_name: agente_api
+    build: .
+    image: agente-rag-python:latest
+    restart: always
+    depends_on:
+      - evolution-api
+    ports:
+      - "127.0.0.1:8000:8000"
+    env_file:
+      - .env
+    environment:
+      - EVOLUTION_URL=http://evolution-api:8080
+    volumes:
+      - ./base:/app/base
+      - ./db:/app/db
+      - ./dados:/app/dados
+    command: uvicorn api:app --host 0.0.0.0 --port 8000
+    networks:
+      - rede_agente
+
+  agente_streamlit:
+    container_name: agente_streamlit
+    build: .
+    image: agente-rag-python:latest
+    restart: always
+    depends_on:
+      - agente_api
+    ports:
+      - "127.0.0.1:8501:8501"
+    env_file:
+      - .env
+    environment:
+      - API_URL=http://agente_api:8000
+    volumes:
+      - ./base:/app/base
+      - ./db:/app/db
+      - ./dados:/app/dados
+    command: streamlit run app.py --server.address 0.0.0.0 --server.port 8501 --server.headless true
+    networks:
+      - rede_agente
+
+volumes:
+  evolution_instances:
+  evolution_postgres_data:
+  evolution_redis_data:
+
+networks:
+  rede_agente:
+    driver: bridge
