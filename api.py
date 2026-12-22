@@ -19,7 +19,9 @@ from motor import LLM_MODEL, limpar_historico, responder
 load_dotenv()
 
 BASE_DIR = Path(__file__).resolve().parent
-ARQUIVO_ESTADO = BASE_DIR / "estado_atendimento.json"
+PASTA_DADOS = BASE_DIR / "dados"
+PASTA_DADOS.mkdir(exist_ok=True)
+ARQUIVO_ESTADO = PASTA_DADOS / "estado_atendimento.json"
 
 # --- Configurações Meta Cloud API (mantidas como fallback) ---
 WHATSAPP_TOKEN = os.getenv("WHATSAPP_TOKEN", "")
