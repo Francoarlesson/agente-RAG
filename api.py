@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import json
 import os
 import threading
@@ -9,14 +10,22 @@ from zoneinfo import ZoneInfo
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query
 from fastapi.responses import PlainTextResponse
 from langchain_core.messages import HumanMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
 from pydantic import BaseModel
 
 from ferramentas import recarregar_db
-from motor import LLM_MODEL, limpar_historico, responder
+from motor import (
+    LLM_MODEL,
+    limpar_historico,
+    obter_prompt,
+    prompt_personalizado_ativo,
+    responder,
+    restaurar_prompt_padrao,
+    salvar_prompt,
+)
 
 load_dotenv()
 
@@ -43,6 +52,7 @@ DIGITANDO_MIN_SEGUNDOS = float(os.getenv("DIGITANDO_MIN_SEGUNDOS", "1.5"))
 DIGITANDO_MAX_MS = int(os.getenv("DIGITANDO_MAX_MS", "6000"))
 MAX_IDADE_MENSAGEM_SEGUNDOS = int(os.getenv("MAX_IDADE_MENSAGEM_SEGUNDOS", "90"))
 NUMERO_ADMIN_ENV = os.getenv("NUMERO_ADMIN", "").strip()
+ADMIN_SENHA = os.getenv("ADMIN_SENHA", "").strip()
 
 # --- Transbordo para Equipe / Vendedor ---
 DESTINO_EQUIPE = os.getenv("DESTINO_EQUIPE", "").strip()
@@ -109,14 +119,27 @@ _modelo_transcricao = ChatGoogleGenerativeAI(
 
 app = FastAPI(
     title="API Agente Universal RAG",
-    description="Backend do agente para WhatsApp com controle de atendimento humano, horário, transbordo e debounce.",
-    version="2.2.0",
+    description="Backend do agente para WhatsApp com controle de atendimento humano, horário, transbordo, prompt editável, proteção admin e debounce.",
+    version="2.4.0",
 )
 
 
 class MensagemEntrada(BaseModel):
     telefone: str
     mensagem: str
+
+
+class PromptEntrada(BaseModel):
+    prompt: str
+    limpar_memorias: bool = True
+
+
+def verificar_senha_admin(x_admin_key: str = Header(default="")):
+    """Exige o cabeçalho X-Admin-Key nas rotas /admin quando ADMIN_SENHA estiver definida."""
+    if not ADMIN_SENHA:
+        return
+    if not hmac.compare_digest(x_admin_key, ADMIN_SENHA):
+        raise HTTPException(status_code=401, detail="Senha administrativa inválida.")
 
 
 # =========================================================
@@ -858,6 +881,8 @@ def status():
         "loja_aberta": loja_esta_aberta(),
         "modo_fora_horario": MODO_FORA_HORARIO,
         "transbordo_configurado": bool(DESTINO_EQUIPE or NUMERO_ADMIN_ENV),
+        "prompt_personalizado": prompt_personalizado_ativo(),
+        "admin_protegido": bool(ADMIN_SENHA),
     }
 
 
@@ -910,13 +935,13 @@ def resetar_conversa(telefone: str):
     return {"status": f"Histórico de {telefone} limpo."}
 
 
-@app.get("/admin/pausados")
+@app.get("/admin/pausados", dependencies=[Depends(verificar_senha_admin)])
 def ver_pausados():
     """Mostra todos os números pausados (48h e permanentes) e status do modo teste."""
     return listar_pausados()
 
 
-@app.post("/admin/pausar/{telefone}")
+@app.post("/admin/pausar/{telefone}", dependencies=[Depends(verificar_senha_admin)])
 def admin_pausar(telefone: str, permanente: bool = False):
     """Pausa o bot para um número (use ?permanente=true para clientes em obra/fornecedores)."""
     sessao = normalizar_numero_br(telefone)
@@ -930,7 +955,7 @@ def admin_pausar(telefone: str, permanente: bool = False):
     return {"status": f"Bot pausado ({tipo}) para {sessao}."}
 
 
-@app.post("/admin/reativar/{telefone}")
+@app.post("/admin/reativar/{telefone}", dependencies=[Depends(verificar_senha_admin)])
 def admin_reativar(telefone: str):
     """Reativa o bot imediatamente para um número."""
     sessao = normalizar_numero_br(telefone)
@@ -938,13 +963,50 @@ def admin_reativar(telefone: str):
     return {"status": f"Bot reativado para {sessao}."}
 
 
-@app.post("/admin/recarregar")
+@app.post("/admin/recarregar", dependencies=[Depends(verificar_senha_admin)])
 def admin_recarregar():
     """Recarrega o banco vetorial ChromaDB e limpa históricos em RAM após atualizar PDF."""
     recarregar_db()
     limpar_historico()
     _ultimo_aviso_fechado.clear()
     return {"status": "Base vetorial e históricos recarregados."}
+
+
+@app.get("/admin/prompt", dependencies=[Depends(verificar_senha_admin)])
+def admin_obter_prompt():
+    """Retorna o prompt ativo (personalizado ou padrão)."""
+    return {
+        "prompt": obter_prompt(),
+        "personalizado": prompt_personalizado_ativo(),
+    }
+
+
+@app.post("/admin/prompt", dependencies=[Depends(verificar_senha_admin)])
+def admin_salvar_prompt(dados: PromptEntrada):
+    """Salva o prompt personalizado em dados/prompt.txt e opcionalmente limpa memórias."""
+    try:
+        salvo = salvar_prompt(dados.prompt)
+    except ValueError as erro:
+        raise HTTPException(status_code=400, detail=str(erro))
+
+    if dados.limpar_memorias:
+        limpar_historico()
+    return {
+        "status": "Prompt atualizado com sucesso.",
+        "tamanho": len(salvo),
+        "memorias_limpas": dados.limpar_memorias,
+    }
+
+
+@app.post("/admin/prompt/restaurar", dependencies=[Depends(verificar_senha_admin)])
+def admin_restaurar_prompt():
+    """Restaura o SYSTEM_PROMPT_PADRAO e limpa históricos em RAM."""
+    padrao = restaurar_prompt_padrao()
+    limpar_historico()
+    return {
+        "status": "Prompt restaurado para o padrão.",
+        "prompt": padrao,
+    }
 
 
 # =========================================================

@@ -1,3 +1,6 @@
+import os
+from pathlib import Path
+
 from dotenv import load_dotenv
 from langchain_core.messages import (
     AIMessage,
@@ -16,9 +19,14 @@ from ferramentas import (
 
 load_dotenv()
 
+BASE_DIR = Path(__file__).resolve().parent
+PASTA_DADOS = BASE_DIR / "dados"
+PASTA_DADOS.mkdir(exist_ok=True)
+ARQUIVO_PROMPT = PASTA_DADOS / "prompt.txt"
+
 LLM_MODEL = "gemini-3.5-flash-lite"
 
-SYSTEM_PROMPT = """Você é um atendente humano no WhatsApp: simpático, direto, natural e objetivo.
+SYSTEM_PROMPT_PADRAO = """Você é um atendente humano no WhatsApp: simpático, direto, natural e objetivo.
 Todas as informações sobre a empresa, serviços, produtos, preços, regras e prazos vêm EXCLUSIVAMENTE dos documentos retornados pela ferramenta 'buscar_base_conhecimento'.
 
 REGRAS ESTRITAS:
@@ -58,6 +66,9 @@ Exemplo 2:
 Cliente: Vocês fazem visita no local? Tenho um pouco de urgência.
 Atendente: Fazemos sim! A visita técnica tem uma taxa de R$ 80, que é descontada da entrada se você fechar com a gente, e nosso prazo médio de entrega é de 15 dias úteis. Como você tem urgência, posso te passar agora para um atendente combinar o melhor horário?"""
 
+# Alias de compatibilidade caso algum script antigo importe SYSTEM_PROMPT
+SYSTEM_PROMPT = SYSTEM_PROMPT_PADRAO
+
 _ferramentas = [
     buscar_base_conhecimento,
     calculadora,
@@ -72,6 +83,38 @@ _modelo = ChatGoogleGenerativeAI(
 # Memória em RAM separada por cliente: {"5531999990000": [HumanMessage, AIMessage, ...]}
 # (Em produção, este dicionário é trocado por SQLite ou Redis para não zerar ao reiniciar.)
 _historicos: dict[str, list] = {}
+
+
+def obter_prompt() -> str:
+    """Lê o prompt personalizado em dados/prompt.txt ou usa o padrão se não existir."""
+    if ARQUIVO_PROMPT.exists():
+        conteudo = ARQUIVO_PROMPT.read_text(encoding="utf-8").strip()
+        if conteudo:
+            return conteudo
+    return SYSTEM_PROMPT_PADRAO
+
+
+def salvar_prompt(novo_prompt: str) -> str:
+    """Salva o prompt de forma atômica em dados/prompt.txt."""
+    texto = novo_prompt.strip()
+    if not texto:
+        raise ValueError("O prompt não pode ficar vazio.")
+    tmp = ARQUIVO_PROMPT.with_suffix(".tmp")
+    tmp.write_text(texto, encoding="utf-8")
+    os.replace(tmp, ARQUIVO_PROMPT)
+    return texto
+
+
+def restaurar_prompt_padrao() -> str:
+    """Remove a personalização e volta para o SYSTEM_PROMPT_PADRAO."""
+    if ARQUIVO_PROMPT.exists():
+        ARQUIVO_PROMPT.unlink()
+    return SYSTEM_PROMPT_PADRAO
+
+
+def prompt_personalizado_ativo() -> bool:
+    """Indica se há um prompt customizado salvo em dados/prompt.txt."""
+    return ARQUIVO_PROMPT.exists()
 
 
 def _extrair_texto(conteudo) -> str:
@@ -89,7 +132,7 @@ def _extrair_texto(conteudo) -> str:
 
 
 def limpar_historico(session_id: str | None = None):
-    """Limpa o histórico de um cliente específico ou de todos (útil ao trocar PDF)."""
+    """Limpa o histórico de um cliente específico ou de todos (útil ao trocar PDF ou prompt)."""
     if session_id:
         _historicos.pop(session_id, None)
     else:
@@ -104,7 +147,7 @@ def responder(session_id: str, pergunta: str) -> dict:
     resposta_final = "Desculpe, não consegui processar sua solicitação agora."
 
     mensagens_turno = [
-        SystemMessage(content=SYSTEM_PROMPT),
+        SystemMessage(content=obter_prompt()),
         *historico_cliente[-10:],
         HumanMessage(content=pergunta),
     ]

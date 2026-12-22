@@ -1,136 +1,160 @@
+import hmac
+import os
 from pathlib import Path
+
+import httpx
 import streamlit as st
 from dotenv import load_dotenv
-from langchain_google_genai import ChatGoogleGenerativeAI
-from langchain_core.messages import (
-    SystemMessage,
-    HumanMessage,
-    AIMessage,
-    ToolMessage,
-)
+
 from criar_db import criar_db
-from ferramentas import buscar_base_conhecimento, calculadora, recarregar_db
+from ferramentas import recarregar_db
+from motor import (
+    limpar_historico,
+    obter_prompt,
+    prompt_personalizado_ativo,
+    responder,
+    restaurar_prompt_padrao,
+    salvar_prompt,
+)
 
 load_dotenv()
 
 BASE_DIR = Path(__file__).resolve().parent
 PASTA_BASE = BASE_DIR / "base"
-LLM_MODEL = "gemini-3.5-flash-lite"
-
-SYSTEM_PROMPT = """Você é um atendente humano no WhatsApp: simpático, direto, natural e objetivo.
-Todas as informações sobre a empresa, serviços, produtos, preços, regras e prazos vêm EXCLUSIVAMENTE dos documentos retornados pela ferramenta 'buscar_base_conhecimento'.
-
-REGRAS ESTRITAS:
-1. Só responda sem chamar ferramentas quando a mensagem do usuário for EXCLUSIVAMENTE uma saudação curta (ex.: "oi", "olá", "bom dia") sem nenhuma pergunta ou pedido.
-2. Para QUALQUER pergunta sobre a empresa, serviços, produtos, preços, regras, prazos, contatos ou conteúdo dos arquivos, chame obrigatoriamente 'buscar_base_conhecimento'.
-3. PROIBIDO INVENTAR OU USAR CONHECIMENTO EXTERNO:
-  - Se o assunto NÃO fizer parte do ramo da empresa nos documentos, informe educadamente que a empresa não trabalha com isso e diga brevemente com o que você pode ajudar (sem encaminhar para atendente humano).
-  - Se o assunto for da empresa, mas o detalhe específico não estiver nos documentos, diga de forma natural que não tem essa informação no momento (nunca mencione "base", "documentos" ou "sistema") e ofereça encaminhar para um atendente humano.
-  - Nunca invente serviços, preços, descontos, prazos ou benefícios.
-4. CÁLCULOS E ORÇAMENTOS:
-  - Primeiro consulte preços e regras em 'buscar_base_conhecimento'.
-  - Se faltarem dados do cliente (medidas, quantidade, forma de pagamento), pergunte antes de calcular.
-  - NUNCA faça contas de cabeça — inclusive divisão de parcelas deve passar pela ferramenta 'calculadora'.
-5. FORMATAÇÃO E TOM HUMANO PARA WHATSAPP:
-  - Escreva em português do Brasil como uma pessoa real conversando no WhatsApp: frases curtas, simples, diretas e naturais, sem formalidade excessiva.
-  - PROIBIDO USAR LISTAS: nunca use listas numeradas (1., 2., 3.), marcadores (-, *, •) ou tópicos. Escreva sempre em texto corrido.
-  - Mantenha a resposta curta (no máximo 1 ou 2 parágrafos breves, com 2 a 4 linhas no total).
-  - Nunca use LaTeX ($...$).
-  - Evite excesso de negrito. Quando precisar destacar algo pontual, use apenas UM asterisco (*exemplo*) em vez de dois (**exemplo**).
-6. REVISÃO ANTES DE ENVIAR:
-  - Antes de responder ao cliente, releia sua mensagem mentalmente, corte palavras desnecessárias e resuma o texto para que fique o mais curto e objetivo possível, mantendo só as informações essenciais.
-
-EXEMPLOS DE RESPOSTAS HUMANAS (use apenas como modelo de tom e tamanho; consulte sempre 'buscar_base_conhecimento' para os dados reais):
-
-Exemplo 1:
-Cliente: Vocês fazem toldo sob medida? Queria um orçamento.
-Atendente: Fazemos sim, trabalhamos com toldos sob medida e coberturas! Para elaborarmos o pré-orçamento gratuito, por favor me envie as medidas aproximadas, o bairro, se já tem estrutura no local e uma foto ou vídeo do espaço.
-
-Exemplo 2:
-Cliente: Vocês fazem visita no local? Tenho um pouco de urgência.
-Atendente: Fazemos sim! A visita técnica tem uma taxa de R$ 80, que é descontada da entrada se você fechar com a gente, e nosso prazo médio de entrega é de 15 dias úteis. Como você tem urgência, posso te passar agora para um atendente combinar o melhor horário?"""
-
-def extrair_texto(conteudo) -> str:
-    if isinstance(conteudo, str):
-        return conteudo
-    if isinstance(conteudo, list):
-        partes = []
-        for bloco in conteudo:
-            if isinstance(bloco, str):
-                partes.append(bloco)
-            elif isinstance(bloco, dict) and bloco.get("type") == "text":
-                partes.append(bloco.get("text", ""))
-        return "".join(partes)
-    return ""
+API_URL = os.getenv("API_URL", "http://localhost:8000").rstrip("/")
+ADMIN_SENHA = os.getenv("ADMIN_SENHA", "").strip()
+SESSAO_STREAMLIT = "painel_streamlit"
 
 
-# --- BLOCO 1: CONFIGURAÇÃO DA PÁGINA E DO MODELO ---
+def _admin_liberado() -> bool:
+    return bool(ADMIN_SENHA) and st.session_state.get("admin_autenticado", False)
+
+
+def _renderizar_login_admin(chave_form: str, mensagem: str):
+    """Exibe o formulário de desbloqueio com comparação segura de senha."""
+    if not ADMIN_SENHA:
+        st.warning(
+            "Defina `ADMIN_SENHA` no arquivo `.env` e reinicie o painel para liberar edições."
+        )
+        return
+
+    st.info(mensagem)
+    with st.form(key=chave_form):
+        senha_digitada = st.text_input("Senha de administrador", type="password")
+        confirmar = st.form_submit_button("🔓 Desbloquear", use_container_width=True)
+
+    if confirmar:
+        if hmac.compare_digest(senha_digitada.strip(), ADMIN_SENHA):
+            st.session_state["admin_autenticado"] = True
+            st.session_state["admin_senha"] = senha_digitada.strip()
+            st.rerun()
+        else:
+            st.error("Senha incorreta.")
+
+
+def _sincronizar_api(rota: str, payload: dict | None = None) -> tuple[bool, str]:
+    """Notifica o backend FastAPI (se estiver rodando) enviando a chave administrativa."""
+    headers = {}
+    senha_ativa = st.session_state.get("admin_senha") or ADMIN_SENHA
+    if senha_ativa:
+        headers["X-Admin-Key"] = senha_ativa
+
+    try:
+        resp = httpx.post(f"{API_URL}{rota}", json=payload, headers=headers, timeout=5)
+        if resp.status_code == 401:
+            return False, "senha_invalida"
+        return resp.status_code < 400, "ok"
+    except Exception:
+        return False, "offline"
+
+
+def _formatar_passos(passos: list[dict]) -> list[str]:
+    linhas = []
+    for passo in passos:
+        previa = str(passo.get("retorno", "")).replace("\n", " ")[:160]
+        linhas.append(
+            f"**Ferramenta:** `{passo.get('ferramenta')}`  \n"
+            f"**Entrada:** `{passo.get('entrada')}`  \n"
+            f"**Retorno:** {previa}..."
+        )
+    return linhas
+
+
+# --- BLOCO 1: CONFIGURAÇÃO DA PÁGINA E MEMÓRIA VISUAL ---
 st.set_page_config(page_title="Agente Universal RAG", page_icon="🤖", layout="centered")
 
-
-@st.cache_resource
-def carregar_modelo():
-    """Guarda o modelo pronto na memória para não reconectar a cada clique."""
-    ferramentas = [buscar_base_conhecimento, calculadora]
-    modelo = ChatGoogleGenerativeAI(
-        model=LLM_MODEL,
-        thinking_level="minimal",
-    ).bind_tools(ferramentas)
-    mapa = {f.name: f for f in ferramentas}
-    return modelo, mapa
-
-
-modelo, mapa_ferramentas = carregar_modelo()
-
-
-# --- BLOCO 2: CADERNINHO DE MEMÓRIA (SESSION STATE) ---
 if "mensagens" not in st.session_state:
-    st.session_state.mensagens = []  # guarda o que aparece na tela (com bastidores)
-
-if "historico_llm" not in st.session_state:
-    st.session_state.historico_llm = []  # guarda o histórico no formato do LangChain
+    st.session_state.mensagens = []
 
 
-# --- BLOCO 3: BARRA LATERAL (UPLOAD DE PDFs) ---
+# --- BLOCO 2: BARRA LATERAL (NAVEGAÇÃO + ÁREA PROTEGIDA DE PDFs) ---
 with st.sidebar:
+    st.header("🧭 Navegação")
+    pagina = st.radio(
+        "Escolha a tela",
+        ["💬 Chat de Teste", "⚙️ Personalidade (Prompt)"],
+        label_visibility="collapsed",
+    )
+
+    st.divider()
     st.header("📄 Base de Conhecimento")
-    st.write("Arraste os PDFs de qualquer empresa e clique no botão para atualizar o agente.")
 
-    arquivos_enviados = st.file_uploader(
-        "Escolha os arquivos PDF",
-        type=["pdf"],
-        accept_multiple_files=True,
-    )
+    if _admin_liberado():
+        st.write("Arraste os PDFs de qualquer empresa e clique no botão para atualizar o agente.")
 
-    substituir_antigos = st.checkbox(
-        "Apagar PDFs antigos ao atualizar",
-        value=True,
-        help="Deixe marcado ao trocar de empresa para não misturar assuntos.",
-    )
+        arquivos_enviados = st.file_uploader(
+            "Escolha os arquivos PDF",
+            type=["pdf"],
+            accept_multiple_files=True,
+        )
 
-    if st.button("🔄 Atualizar Base", use_container_width=True, type="primary"):
-        if not arquivos_enviados:
-            st.warning("Arraste pelo menos um PDF antes de clicar em atualizar.")
-        else:
-            PASTA_BASE.mkdir(exist_ok=True)
+        substituir_antigos = st.checkbox(
+            "Apagar PDFs antigos ao atualizar",
+            value=True,
+            help="Deixe marcado ao trocar de empresa para não misturar assuntos.",
+        )
 
-            if substituir_antigos:
-                for pdf_antigo in PASTA_BASE.glob("*.pdf"):
-                    pdf_antigo.unlink()
+        if st.button("🔄 Atualizar Base", use_container_width=True, type="primary"):
+            if not arquivos_enviados:
+                st.warning("Arraste pelo menos um PDF antes de clicar em atualizar.")
+            else:
+                PASTA_BASE.mkdir(exist_ok=True)
 
-            for arquivo in arquivos_enviados:
-                destino = PASTA_BASE / arquivo.name
-                destino.write_bytes(arquivo.getbuffer())
+                if substituir_antigos:
+                    for pdf_antigo in PASTA_BASE.glob("*.pdf"):
+                        pdf_antigo.unlink()
 
-            with st.spinner("Lendo PDFs e montando o banco vetorial..."):
-                recarregar_db()
-                criar_db()
-                recarregar_db()
+                for arquivo in arquivos_enviados:
+                    destino = PASTA_BASE / arquivo.name
+                    destino.write_bytes(arquivo.getbuffer())
 
-            # Limpa a conversa antiga para o agente começar zerado na nova empresa
-            st.session_state.mensagens = []
-            st.session_state.historico_llm = []
-            st.success("Base atualizada! O agente já está pronto para o novo PDF.")
+                with st.spinner("Lendo PDFs e montando o banco vetorial..."):
+                    recarregar_db()
+                    criar_db()
+                    recarregar_db()
+                    limpar_historico(SESSAO_STREAMLIT)
+                    api_ok, motivo = _sincronizar_api("/admin/recarregar")
+
+                st.session_state.mensagens = []
+                if api_ok:
+                    st.success("Base atualizada no painel e sincronizada com o WhatsApp!")
+                elif motivo == "senha_invalida":
+                    st.warning(
+                        "Base atualizada localmente, mas a API recusou a senha (reinicie o uvicorn se alterou o .env)."
+                    )
+                else:
+                    st.success("Base atualizada localmente! (API do WhatsApp está offline no momento.)")
+
+        st.divider()
+        if st.button("🔒 Bloquear edição", use_container_width=True):
+            st.session_state["admin_autenticado"] = False
+            st.session_state.pop("admin_senha", None)
+            st.rerun()
+    else:
+        _renderizar_login_admin(
+            chave_form="form_login_sidebar",
+            mensagem="Área protegida. Digite a senha para atualizar PDFs ou editar o prompt.",
+        )
 
     st.divider()
     st.subheader("PDFs carregados agora:")
@@ -144,83 +168,163 @@ with st.sidebar:
     st.divider()
     if st.button("🗑️ Limpar conversa", use_container_width=True):
         st.session_state.mensagens = []
-        st.session_state.historico_llm = []
+        limpar_historico(SESSAO_STREAMLIT)
         st.rerun()
 
 
-# --- BLOCO 4: TÍTULO E HISTÓRICO NA TELA ---
-st.title("🤖 Agente Universal")
-st.caption("Responde exclusivamente com base nos PDFs carregados na barra lateral.")
+# --- TELA 1: CHAT DE TESTE ---
+if pagina == "💬 Chat de Teste":
+    st.title("🤖 Agente Universal")
+    st.caption("Usa o mesmo motor, prompt editável e ferramentas do atendimento no WhatsApp.")
 
-for msg in st.session_state.mensagens:
-    with st.chat_message(msg["role"]):
-        if msg.get("passos"):
-            with st.expander("🔍 Ver bastidores (ferramentas usadas)"):
-                for passo in msg["passos"]:
-                    st.markdown(passo)
-        st.markdown(msg["content"])
+    for msg in st.session_state.mensagens:
+        with st.chat_message(msg["role"]):
+            if msg.get("passos"):
+                with st.expander("🔍 Ver bastidores (ferramentas usadas)"):
+                    for passo in msg["passos"]:
+                        st.markdown(passo)
+            st.markdown(msg["content"])
+            if msg.get("transbordo"):
+                tb = msg["transbordo"]
+                st.info(
+                    f"🔔 **Transbordo acionado (o que chegaria ao vendedor):**  \n"
+                    f"**Cliente:** {tb.get('nome_cliente', 'Não informado')}  \n"
+                    f"**Motivo:** {tb.get('motivo', '')}  \n"
+                    f"**Resumo:**\n{tb.get('resumo', '')}"
+                )
+
+    if pergunta := st.chat_input("Digite sua pergunta sobre o documento..."):
+        st.session_state.mensagens.append({"role": "user", "content": pergunta})
+        with st.chat_message("user"):
+            st.markdown(pergunta)
+
+        with st.chat_message("assistant"):
+            with st.spinner("Consultando documentos..."):
+                resultado = responder(session_id=SESSAO_STREAMLIT, pergunta=pergunta)
+
+            passos_formatados = _formatar_passos(resultado.get("passos", []))
+            resposta_final = resultado.get("resposta", "")
+            transbordo = resultado.get("transbordo")
+
+            if passos_formatados:
+                with st.expander("🔍 Ver bastidores (ferramentas usadas)"):
+                    for passo in passos_formatados:
+                        st.markdown(passo)
+
+            st.markdown(resposta_final)
+
+            if transbordo:
+                st.info(
+                    f"🔔 **Transbordo acionado (o que chegaria ao vendedor):**  \n"
+                    f"**Cliente:** {transbordo.get('nome_cliente', 'Não informado')}  \n"
+                    f"**Motivo:** {transbordo.get('motivo', '')}  \n"
+                    f"**Resumo:**\n{transbordo.get('resumo', '')}"
+                )
+
+        st.session_state.mensagens.append(
+            {
+                "role": "assistant",
+                "content": resposta_final,
+                "passos": passos_formatados,
+                "transbordo": transbordo,
+            }
+        )
 
 
-# --- BLOCO 5: CAIXA DE MENSAGEM E LOOP DO AGENTE ---
-if pergunta := st.chat_input("Digite sua pergunta sobre o documento..."):
-    # 1) Mostra a pergunta do usuário na tela e salva no caderninho
-    st.session_state.mensagens.append({"role": "user", "content": pergunta})
-    with st.chat_message("user"):
-        st.markdown(pergunta)
+# --- TELA 2: EDITOR DE PROMPT (PROTEGIDO POR SENHA) ---
+else:
+    st.title("⚙️ Personalidade e Regras do Agente")
 
-    # 2) Chama o agente (exatamente o mesmo cérebro do agente.py)
-    with st.chat_message("assistant"):
-        passos_executados = []
-        resposta_final = ""
+    if not _admin_liberado():
+        _renderizar_login_admin(
+            chave_form="form_login_prompt",
+            mensagem="Digite a senha de administrador para visualizar e editar o prompt do agente.",
+        )
+    else:
+        st.caption(
+            "Edite o tom de voz, regras comerciais e exemplos para qualquer empresa. "
+            "Mantenha os nomes das ferramentas ('buscar_base_conhecimento', 'calculadora' e "
+            "'solicitar_atendimento_humano') para preservar as automações."
+        )
 
-        with st.spinner("Consultando documentos..."):
-            mensagens_turno = [
-                SystemMessage(content=SYSTEM_PROMPT),
-                *st.session_state.historico_llm[-6:],
-                HumanMessage(content=pergunta),
-            ]
+        if "_prompt_para_carregar" in st.session_state:
+            st.session_state["editor_prompt"] = st.session_state.pop("_prompt_para_carregar")
 
-            for _ in range(5):
-                resposta_ia = modelo.invoke(mensagens_turno)
-                mensagens_turno.append(resposta_ia)
+        if "editor_prompt" not in st.session_state:
+            st.session_state["editor_prompt"] = obter_prompt()
 
-                if not resposta_ia.tool_calls:
-                    resposta_final = extrair_texto(resposta_ia.content)
-                    break
+        feedback = st.session_state.pop("_feedback_prompt", None)
+        if feedback:
+            tipo_fb, texto_fb = feedback
+            if tipo_fb == "warning":
+                st.warning(texto_fb)
+            else:
+                st.success(texto_fb)
 
-                for chamada in resposta_ia.tool_calls:
-                    nome = chamada["name"]
-                    args = chamada["args"]
-                    ferramenta = mapa_ferramentas.get(nome)
-                    resultado = (
-                        ferramenta.invoke(args)
-                        if ferramenta
-                        else f"Ferramenta '{nome}' não encontrada."
+        origem = (
+            "Personalizado (`dados/prompt.txt`)"
+            if prompt_personalizado_ativo()
+            else "Padrão do sistema"
+        )
+        st.info(f"Prompt ativo no momento: **{origem}**")
+
+        texto_editado = st.text_area(
+            "System Prompt",
+            key="editor_prompt",
+            height=440,
+        )
+
+        limpar_mem = st.checkbox(
+            "Limpar histórico das conversas ativas ao salvar (recomendado para aplicar imediatamente)",
+            value=True,
+        )
+
+        col1, col2, col3 = st.columns([2, 2, 1])
+
+        with col1:
+            if st.button("💾 Salvar prompt", type="primary", use_container_width=True):
+                try:
+                    salvar_prompt(texto_editado)
+                    if limpar_mem:
+                        limpar_historico()
+                        st.session_state.mensagens = []
+                    api_ok, motivo = _sincronizar_api(
+                        "/admin/prompt",
+                        {"prompt": texto_editado, "limpar_memorias": limpar_mem},
                     )
+                    if api_ok:
+                        st.session_state["_feedback_prompt"] = (
+                            "success",
+                            "Prompt salvo e já sincronizado com o WhatsApp!",
+                        )
+                    elif motivo == "senha_invalida":
+                        st.session_state["_feedback_prompt"] = (
+                            "warning",
+                            "Prompt salvo em dados/prompt.txt, mas a API recusou a senha (reinicie o uvicorn se alterou o .env).",
+                        )
+                    else:
+                        st.session_state["_feedback_prompt"] = (
+                            "success",
+                            "Prompt salvo em dados/prompt.txt! (API do WhatsApp está offline; aplicará ao iniciar.)",
+                        )
+                    st.rerun()
+                except ValueError as erro:
+                    st.error(str(erro))
 
-                    previa = str(resultado).replace("\n", " ")[:160]
-                    passos_executados.append(
-                        f"**Ferramenta:** `{nome}`  \n"
-                        f"**Entrada:** `{args}`  \n"
-                        f"**Retorno:** {previa}..."
-                    )
+        with col2:
+            if st.button("↩️ Restaurar padrão", use_container_width=True):
+                padrao = restaurar_prompt_padrao()
+                limpar_historico()
+                st.session_state.mensagens = []
+                _sincronizar_api("/admin/prompt/restaurar")
+                st.session_state["_prompt_para_carregar"] = padrao
+                st.session_state["_feedback_prompt"] = (
+                    "success",
+                    "Prompt restaurado para o padrão do sistema.",
+                )
+                st.rerun()
 
-                    mensagens_turno.append(
-                        ToolMessage(content=str(resultado), tool_call_id=chamada["id"])
-                    )
-
-        if passos_executados:
-            with st.expander("🔍 Ver bastidores (ferramentas usadas)"):
-                for passo in passos_executados:
-                    st.markdown(passo)
-
-        st.markdown(resposta_final)
-
-    # 3) Salva a resposta da IA nos dois caderninhos de memória
-    st.session_state.mensagens.append({
-        "role": "assistant",
-        "content": resposta_final,
-        "passos": passos_executados,
-    })
-    st.session_state.historico_llm.append(HumanMessage(content=pergunta))
-    st.session_state.historico_llm.append(AIMessage(content=resposta_final))
+        with col3:
+            if st.button("🔄 Recarregar", use_container_width=True):
+                st.session_state["_prompt_para_carregar"] = obter_prompt()
+                st.rerun()
