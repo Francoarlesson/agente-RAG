@@ -1,10 +1,12 @@
 import ast
 import operator
+from contextvars import ContextVar
 from pathlib import Path
+
 from dotenv import load_dotenv
 from langchain_chroma import Chroma
-from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from langchain_core.tools import tool
+from langchain_google_genai import GoogleGenerativeAIEmbeddings
 
 load_dotenv()
 
@@ -14,6 +16,18 @@ EMBEDDING_MODEL = "models/gemini-embedding-001"
 
 _embeddings = GoogleGenerativeAIEmbeddings(model=EMBEDDING_MODEL)
 _db = None
+
+# Espaço isolado por requisição para capturar o resumo do transbordo com segurança
+_caixa_transbordo: ContextVar[dict | None] = ContextVar(
+    "caixa_transbordo", default=None
+)
+
+
+def iniciar_captura_transbordo() -> dict:
+    """Inicializa um dicionário isolado para capturar eventual transbordo na chamada atual."""
+    caixa: dict = {}
+    _caixa_transbordo.set(caixa)
+    return caixa
 
 
 def obter_db():
@@ -92,3 +106,31 @@ def calculadora(expressao: str) -> str:
         return "Erro: divisão por zero."
     except Exception:
         return f"Expressão inválida: '{expressao}'. Envie apenas números e operadores (+, -, *, /, parênteses)."
+
+
+@tool
+def solicitar_atendimento_humano(
+    motivo: str,
+    resumo: str,
+    nome_cliente: str = "Não informado",
+) -> str:
+    """Aciona a equipe humana / vendedor enviando um resumo estruturado do atendimento.
+    Use APENAS quando:
+    1) O cliente já passou todos os dados necessários para avançar com o orçamento, agendamento ou pedido;
+    2) O cliente pedir explicitamente para falar com um atendente humano;
+    3) Houver reclamação, pós-venda, negociação especial ou dúvida fora da base de conhecimento.
+    """
+    caixa = _caixa_transbordo.get()
+    if caixa is not None:
+        caixa.update(
+            {
+                "motivo": motivo.strip(),
+                "nome_cliente": (nome_cliente or "Não informado").strip(),
+                "resumo": resumo.strip(),
+            }
+        )
+    return (
+        "Resumo encaminhado para a equipe com sucesso. "
+        "Agora responda ao cliente de forma breve e simpática confirmando que você já "
+        "passou os detalhes para um especialista dar continuidade ao atendimento."
+    )

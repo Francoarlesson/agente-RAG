@@ -44,6 +44,12 @@ DIGITANDO_MAX_MS = int(os.getenv("DIGITANDO_MAX_MS", "6000"))
 MAX_IDADE_MENSAGEM_SEGUNDOS = int(os.getenv("MAX_IDADE_MENSAGEM_SEGUNDOS", "90"))
 NUMERO_ADMIN_ENV = os.getenv("NUMERO_ADMIN", "").strip()
 
+# --- Transbordo para Equipe / Vendedor ---
+DESTINO_EQUIPE = os.getenv("DESTINO_EQUIPE", "").strip()
+PAUSAR_APOS_TRANSBORDO = (
+    os.getenv("PAUSAR_APOS_TRANSBORDO", "true").strip().lower() == "true"
+)
+
 # --- Controle de Horário de Funcionamento ---
 HORARIO_ATIVO = os.getenv("HORARIO_ATIVO", "false").strip().lower() == "true"
 FUSO_HORARIO = os.getenv("FUSO_HORARIO", "America/Sao_Paulo").strip()
@@ -103,8 +109,8 @@ _modelo_transcricao = ChatGoogleGenerativeAI(
 
 app = FastAPI(
     title="API Agente Universal RAG",
-    description="Backend do agente para WhatsApp com controle de atendimento humano, horário e debounce.",
-    version="2.1.0",
+    description="Backend do agente para WhatsApp com controle de atendimento humano, horário, transbordo e debounce.",
+    version="2.2.0",
 )
 
 
@@ -120,7 +126,10 @@ def _agora_local() -> datetime:
     try:
         return datetime.now(ZoneInfo(FUSO_HORARIO))
     except Exception as erro:
-        print(f"[AVISO] Fuso horário '{FUSO_HORARIO}' indisponível ({erro}); usando hora local do servidor.")
+        print(
+            f"[AVISO] Fuso horário '{FUSO_HORARIO}' indisponível ({erro}); "
+            f"usando hora local do servidor."
+        )
         return datetime.now()
 
 
@@ -454,7 +463,7 @@ def processar_e_responder_whatsapp(telefone: str, texto_cliente: str):
 
 
 # =========================================================
-# EVOLUTION API — ENVIO, MÍDIA, TRANSCRIÇÃO E DEBOUNCE
+# EVOLUTION API — ENVIO, TRANSBORDO, MÍDIA, TRANSCRIÇÃO E DEBOUNCE
 # =========================================================
 def desembrulhar_mensagem(msg: dict) -> dict:
     """Remove envelopes de mensagens temporárias ou visualização única."""
@@ -502,6 +511,36 @@ def enviar_mensagem_evolution(destino: str, sessao: str, texto: str):
         )
     except Exception as erro:
         print(f"[ERRO INTERNO EVOLUTION -> {sessao}]: {erro}")
+
+
+def notificar_equipe_evolution(sessao_cliente: str, transbordo: dict):
+    """Envia resumo estruturado do lead para o vendedor ou grupo da equipe no WhatsApp."""
+    destino = DESTINO_EQUIPE or NUMERO_ADMIN_ENV
+    if not destino:
+        print("[AVISO TRANSBORDO] Configure DESTINO_EQUIPE ou NUMERO_ADMIN no .env.")
+        return
+
+    destino_envio = destino if "@" in destino else normalizar_numero_br(destino)
+    sessao_destino = destino_envio.split("@")[0].split(":")[0]
+    horario = _agora_local().strftime("%d/%m %H:%M")
+    aviso_expediente = (
+        "" if loja_esta_aberta() else "\n🌙 _Recebido fora do horário comercial_"
+    )
+    link_wa = (
+        f"https://wa.me/{sessao_cliente}"
+        if sessao_cliente.isdigit()
+        else sessao_cliente
+    )
+
+    mensagem = (
+        f"🔔 *NOVO ATENDIMENTO PARA EQUIPE* ({horario}){aviso_expediente}\n\n"
+        f"• *Cliente:* {transbordo.get('nome_cliente', 'Não informado')}\n"
+        f"• *WhatsApp:* {link_wa}\n"
+        f"• *Motivo:* {transbordo.get('motivo', 'Atendimento humano')}\n\n"
+        f"*Resumo:*\n{transbordo.get('resumo', '')}"
+    )
+    print(f"[TRANSBORDO -> {sessao_destino}] Notificando equipe sobre {sessao_cliente}...")
+    enviar_mensagem_evolution(destino_envio, sessao_destino, mensagem)
 
 
 def enviar_presenca_evolution(
@@ -675,6 +714,16 @@ async def _executar_apos_debounce(sessao: str):
         await asyncio.to_thread(
             enviar_mensagem_evolution, destino_jid, sessao, resultado["resposta"]
         )
+
+        transbordo = resultado.get("transbordo")
+        if transbordo:
+            await asyncio.to_thread(notificar_equipe_evolution, sessao, transbordo)
+            if PAUSAR_APOS_TRANSBORDO:
+                pausar_temporariamente(sessao)
+                print(
+                    f"[TRANSBORDO CONCLUÍDO -> {sessao}] Equipe notificada e bot "
+                    f"pausado por {PAUSA_HUMANA_HORAS:.0f}h."
+                )
     except Exception as erro:
         asyncio.create_task(
             asyncio.to_thread(enviar_presenca_evolution, destino_jid, "paused", 100)
@@ -740,10 +789,14 @@ def _processar_comando_admin(destino_jid: str, sessao_admin: str, texto: str):
         dados = listar_pausados()
         temp = dados["pausados_temporarios_horas_restantes"]
         perm = dados["pausados_permanentes"]
-        status_loja = "ABERTA" if dados["loja_aberta"] else f"FECHADA ({MODO_FORA_HORARIO})"
+        status_loja = (
+            "ABERTA" if dados["loja_aberta"] else f"FECHADA ({MODO_FORA_HORARIO})"
+        )
+        status_transbordo = "CONFIGURADO" if (DESTINO_EQUIPE or NUMERO_ADMIN_ENV) else "NÃO CONFIGURADO"
         linhas = [
             "*Status do Agente*",
             f"• Loja agora: {status_loja}",
+            f"• Transbordo equipe: {status_transbordo}",
             f"• Modo teste: {'ATIVO (' + ', '.join(dados['numeros_teste']) + ')' if dados['modo_teste_ativo'] else 'DESATIVADO (produção)'}",
             f"• Pausas 48h ativas ({len(temp)}): "
             + (", ".join(f"{n} ({h}h)" for n, h in temp.items()) or "nenhuma"),
@@ -804,12 +857,16 @@ def status():
         "horario_ativo": HORARIO_ATIVO,
         "loja_aberta": loja_esta_aberta(),
         "modo_fora_horario": MODO_FORA_HORARIO,
+        "transbordo_configurado": bool(DESTINO_EQUIPE or NUMERO_ADMIN_ENV),
     }
 
 
 @app.post("/chat")
-def simular_chat(dados: MensagemEntrada):
-    """Rota direta para testar o agente simulando diferentes números de WhatsApp."""
+def simular_chat(dados: MensagemEntrada, notificar_equipe: bool = False):
+    """
+    Rota direta para testar o agente simulando diferentes números de WhatsApp.
+    Use ?notificar_equipe=true se quiser disparar a notificação real de transbordo na Evolution API.
+    """
     sessao = normalizar_numero_br(dados.telefone)
     aberta = loja_esta_aberta()
 
@@ -823,16 +880,23 @@ def simular_chat(dados: MensagemEntrada):
             "telefone": dados.telefone,
             "loja_aberta": aberta,
             "resposta": resp_texto,
+            "transbordo": None,
             "bastidores": [],
         }
 
     prefixo = _prefixo_fora_horario(sessao)
     entrada = f"{prefixo}\n{dados.mensagem}" if prefixo else dados.mensagem
     resultado = responder(session_id=sessao, pergunta=entrada)
+    transbordo = resultado.get("transbordo")
+
+    if transbordo and notificar_equipe:
+        notificar_equipe_evolution(sessao, transbordo)
+
     return {
         "telefone": dados.telefone,
         "loja_aberta": aberta,
         "resposta": resultado["resposta"],
+        "transbordo": transbordo,
         "bastidores": resultado["passos"],
     }
 

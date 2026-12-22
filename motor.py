@@ -1,12 +1,18 @@
 from dotenv import load_dotenv
-from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.messages import (
-    SystemMessage,
-    HumanMessage,
     AIMessage,
+    HumanMessage,
+    SystemMessage,
     ToolMessage,
 )
-from ferramentas import buscar_base_conhecimento, calculadora
+from langchain_google_genai import ChatGoogleGenerativeAI
+
+from ferramentas import (
+    buscar_base_conhecimento,
+    calculadora,
+    iniciar_captura_transbordo,
+    solicitar_atendimento_humano,
+)
 
 load_dotenv()
 
@@ -28,12 +34,19 @@ REGRAS ESTRITAS:
   - NUNCA faça contas de cabeça — inclusive divisão de parcelas deve passar pela ferramenta 'calculadora'.
 5. FORMATAÇÃO E TOM HUMANO PARA WHATSAPP:
   - Escreva em português do Brasil como uma pessoa real conversando no WhatsApp: frases curtas, simples, diretas e naturais, sem formalidade excessiva.
-  - PROIBIDO USAR LISTAS: nunca use listas numeradas (1., 2., 3.), marcadores (-, *, •) ou tópicos. Escreva sempre em texto corrido.
+  - PROIBIDO USAR LISTAS na resposta ao cliente: nunca use listas numeradas (1., 2., 3.), marcadores (-, *, •) ou tópicos. Escreva sempre em texto corrido.
   - Mantenha a resposta curta (no máximo 1 ou 2 parágrafos breves, com 2 a 4 linhas no total).
   - Nunca use LaTeX ($...$).
   - Evite excesso de negrito. Quando precisar destacar algo pontual, use apenas UM asterisco (*exemplo*) em vez de dois (**exemplo**).
 6. REVISÃO ANTES DE ENVIAR:
   - Antes de responder ao cliente, releia sua mensagem mentalmente, corte palavras desnecessárias e resuma o texto para que fique o mais curto e objetivo possível, mantendo só as informações essenciais.
+7. TRANSBORDO PARA EQUIPE HUMANA:
+  - Chame a ferramenta 'solicitar_atendimento_humano' SOMENTE quando:
+    a) o cliente já informou os dados principais para avançar com o orçamento, agendamento ou pedido;
+    b) o cliente pedir explicitamente para falar com um atendente humano ou aceitar sua oferta de encaminhamento;
+    c) houver reclamação, pós-venda, negociação especial ou dúvida legítima fora dos documentos.
+  - Não chame essa ferramenta antes de coletar as informações básicas do pedido, salvo se o cliente insistir em falar com uma pessoa.
+  - No parâmetro 'resumo' (uso interno do vendedor), organize em tópicos curtos tudo que o cliente informou na conversa (serviço/produto, medidas/detalhes, bairro/endereço, se enviou fotos/vídeos e observações). A resposta final enviada ao cliente continua seguindo a Regra 5 (texto corrido e curto).
 
 EXEMPLOS DE RESPOSTAS HUMANAS (use apenas como modelo de tom e tamanho; consulte sempre 'buscar_base_conhecimento' para os dados reais):
 
@@ -44,7 +57,12 @@ Atendente: Fazemos sim, trabalhamos com toldos sob medida e coberturas! Para ela
 Exemplo 2:
 Cliente: Vocês fazem visita no local? Tenho um pouco de urgência.
 Atendente: Fazemos sim! A visita técnica tem uma taxa de R$ 80, que é descontada da entrada se você fechar com a gente, e nosso prazo médio de entrega é de 15 dias úteis. Como você tem urgência, posso te passar agora para um atendente combinar o melhor horário?"""
-_ferramentas = [buscar_base_conhecimento, calculadora]
+
+_ferramentas = [
+    buscar_base_conhecimento,
+    calculadora,
+    solicitar_atendimento_humano,
+]
 _mapa_ferramentas = {f.name: f for f in _ferramentas}
 _modelo = ChatGoogleGenerativeAI(
     model=LLM_MODEL,
@@ -80,13 +98,14 @@ def limpar_historico(session_id: str | None = None):
 
 def responder(session_id: str, pergunta: str) -> dict:
     """Executa o loop do agente mantendo o histórico isolado por session_id."""
+    caixa_transbordo = iniciar_captura_transbordo()
     historico_cliente = _historicos.setdefault(session_id, [])
     passos_executados = []
     resposta_final = "Desculpe, não consegui processar sua solicitação agora."
 
     mensagens_turno = [
         SystemMessage(content=SYSTEM_PROMPT),
-        *historico_cliente[-6:],
+        *historico_cliente[-10:],
         HumanMessage(content=pergunta),
     ]
 
@@ -119,4 +138,8 @@ def responder(session_id: str, pergunta: str) -> dict:
     # Mantém no máximo as últimas 20 mensagens por cliente para não lotar a RAM
     _historicos[session_id] = historico_cliente[-20:]
 
-    return {"resposta": resposta_final, "passos": passos_executados}
+    return {
+        "resposta": resposta_final,
+        "passos": passos_executados,
+        "transbordo": caixa_transbordo or None,
+    }
