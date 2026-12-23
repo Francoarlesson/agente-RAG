@@ -1,7 +1,10 @@
 import asyncio
 import os
 import re
+import shutil
 import time
+
+import chromadb
 from pathlib import Path
 from typing import Optional
 
@@ -34,7 +37,7 @@ from auth import (
 )
 from criar_db import criar_db, pasta_base_empresa
 from database import Base, SessionLocal, engine, get_db, redis_client
-from ferramentas import recarregar_db
+from ferramentas import CAMINHO_DB, nome_collection, recarregar_db
 from models import Atendimento, ConsumoToken, Documento, Empresa, Usuario
 from motor import (
     SYSTEM_PROMPT_PADRAO,
@@ -503,6 +506,83 @@ def admin_atualizar_empresa(
     db.commit()
     db.refresh(empresa)
     return {"empresa": _serializar_empresa(empresa)}
+
+
+@app.delete("/admin/empresas/{empresa_id}")
+async def admin_excluir_empresa(
+    empresa_id: int,
+    deletar_instancia_evolution: bool = Query(default=False),
+    _: Usuario = Depends(exigir_superadmin),
+    db: Session = Depends(get_db),
+):
+    empresa = db.get(Empresa, empresa_id)
+    if not empresa:
+        raise HTTPException(status_code=404, detail="Empresa não encontrada.")
+
+    nome_empresa = empresa.nome
+    slug_empresa = empresa.slug
+    instancia = empresa.evolution_instance
+
+    # 1. Cancela buffers e tarefas de debounce em RAM dessa empresa
+    for _, sessao in [k for k in list(_tarefas_debounce.keys()) if k[0] == empresa_id]:
+        _cancelar_debounce(empresa_id, sessao)
+    for mapa in (_buffers_texto, _buffers_midia, _destinos_jid):
+        for k in [k for k in list(mapa.keys()) if k[0] == empresa_id]:
+            mapa.pop(k, None)
+
+    # 2. Apaga no PostgreSQL (CASCADE remove usuarios, documentos, atendimentos e consumo_tokens)
+    db.delete(empresa)
+    db.commit()
+
+    # 3. Remove collection isolada do ChromaDB e limpa cache
+    recarregar_db(empresa_id)
+    chroma_removido = False
+    try:
+        chromadb.PersistentClient(path=CAMINHO_DB).delete_collection(
+            name=nome_collection(empresa_id)
+        )
+        chroma_removido = True
+    except Exception:
+        pass
+
+    # 4. Remove pasta local de PDFs da empresa
+    pasta = pasta_base_empresa(empresa_id)
+    shutil.rmtree(pasta, ignore_errors=True)
+
+    # 5. Remove chaves da empresa no Redis
+    prefixos_redis = (
+        "historico",
+        "pausa_temp",
+        "pausa_perm",
+        "cooldown_fechado",
+        "msg_proc",
+        "bot_envio_txt",
+        "bot_envio_id",
+        "hist_checado",
+    )
+    chaves_removidas = 0
+    for prefixo in prefixos_redis:
+        chaves = list(redis_client.scan_iter(match=f"{prefixo}:{empresa_id}:*"))
+        if chaves:
+            chaves_removidas += int(redis_client.delete(*chaves))
+
+    # 6. Opcional: remove a instância na Evolution API
+    evolution_info = None
+    if deletar_instancia_evolution and instancia:
+        try:
+            evolution_info = await asyncio.to_thread(evolution_client.deletar_instancia, instancia)
+        except Exception as erro:
+            evolution_info = {"erro": str(erro)}
+
+    return {
+        "status": "excluida",
+        "empresa_id": empresa_id,
+        "nome": nome_empresa,
+        "slug": slug_empresa,
+        "chroma_removido": chroma_removido,
+        "chaves_redis_removidas": chaves_removidas,
+        "evolution": evolution_info,
+    }
 
 
 @app.post("/admin/usuarios", status_code=201)
