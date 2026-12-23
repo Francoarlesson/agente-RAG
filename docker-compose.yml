@@ -32,6 +32,8 @@ services:
     container_name: evolution_postgres
     image: postgres:15-alpine
     restart: always
+    ports:
+      - "127.0.0.1:5432:5432"
     environment:
       - POSTGRES_USER=${POSTGRES_USER:-evolution}
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-evolution123}
@@ -50,6 +52,8 @@ services:
     container_name: evolution_redis
     image: redis:7-alpine
     restart: always
+    ports:
+      - "127.0.0.1:6379:6379"
     command: ["redis-server", "--appendonly", "yes"]
     volumes:
       - evolution_redis_data:/data
@@ -62,13 +66,20 @@ services:
     image: agente-rag-python:latest
     restart: always
     depends_on:
-      - evolution-api
+      evolution-api:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
     ports:
       - "127.0.0.1:8000:8000"
     env_file:
       - .env
     environment:
       - EVOLUTION_URL=http://evolution-api:8080
+      - DATABASE_URL=postgresql://${POSTGRES_USER:-evolution}:${POSTGRES_PASSWORD:-evolution123}@postgres:5432/${SAAS_DB:-agente_saas}
+      - REDIS_URL=redis://redis:6379/2
     volumes:
       - ./base:/app/base
       - ./db:/app/db
