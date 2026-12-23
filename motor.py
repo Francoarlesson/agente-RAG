@@ -1,5 +1,6 @@
+import json
 import os
-from pathlib import Path
+from decimal import Decimal
 
 from dotenv import load_dotenv
 from langchain_core.messages import (
@@ -10,27 +11,32 @@ from langchain_core.messages import (
 )
 from langchain_google_genai import ChatGoogleGenerativeAI
 
+from database import SessionLocal, redis_client
 from ferramentas import (
     buscar_base_conhecimento,
     calculadora,
+    definir_empresa_atual,
     iniciar_captura_transbordo,
+    resetar_empresa_atual,
     solicitar_atendimento_humano,
 )
+from models import ConsumoToken, Empresa
 
 load_dotenv()
 
-BASE_DIR = Path(__file__).resolve().parent
-PASTA_DADOS = BASE_DIR / "dados"
-PASTA_DADOS.mkdir(exist_ok=True)
-ARQUIVO_PROMPT = PASTA_DADOS / "prompt.txt"
+LLM_MODEL = os.getenv("LLM_MODEL", "gemini-3.5-flash-lite")
+HISTORICO_TTL_SEGUNDOS = int(os.getenv("HISTORICO_TTL_SEGUNDOS", str(48 * 3600)))
+HISTORICO_MAX_MENSAGENS = 20
 
-LLM_MODEL = "gemini-3.5-flash-lite"
+# Preços estimados por 1 milhão de tokens (USD) — ajuste conforme a tabela vigente do modelo
+PRECO_INPUT_1M_USD = Decimal(os.getenv("PRECO_INPUT_1M_USD", "0.10"))
+PRECO_OUTPUT_1M_USD = Decimal(os.getenv("PRECO_OUTPUT_1M_USD", "0.40"))
 
 SYSTEM_PROMPT_PADRAO = """Você é um atendente humano no WhatsApp: simpático, direto, natural e objetivo.
 Todas as informações sobre a empresa, serviços, produtos, preços, regras e prazos vêm EXCLUSIVAMENTE dos documentos retornados pela ferramenta 'buscar_base_conhecimento'.
 
 REGRAS ESTRITAS:
-1. Só responda sem chamar ferramentas quando a mensagem do usuário for EXCLUSIVAMENTE uma saudação curta (ex.: "oi", "olá", "bom dia") sem nenhuma pergunta ou pedido.
+1. Só responda sem chamar ferramentas quando a mensagem do usuário for EXCLUSIVAMENTE uma saudação curta (ex.: "oi", "olá", "bom dia", "boa noite") sem nenhuma pergunta ou pedido. Nesses casos, apenas cumprimente de volta de forma natural e pergunte como pode ajudar. NÃO pergunte o nome do cliente nessa primeira saudação; deixe para perguntar o nome só depois que ele disser o que precisa.
 2. Para QUALQUER pergunta sobre a empresa, serviços, produtos, preços, regras, prazos, contatos ou conteúdo dos arquivos, chame obrigatoriamente 'buscar_base_conhecimento'.
 3. PROIBIDO INVENTAR OU USAR CONHECIMENTO EXTERNO:
   - Se o assunto NÃO fizer parte do ramo da empresa nos documentos, informe educadamente que a empresa não trabalha com isso e diga brevemente com o que você pode ajudar (sem encaminhar para atendente humano).
@@ -48,25 +54,15 @@ REGRAS ESTRITAS:
   - Evite excesso de negrito. Quando precisar destacar algo pontual, use apenas UM asterisco (*exemplo*) em vez de dois (**exemplo**).
 6. REVISÃO ANTES DE ENVIAR:
   - Antes de responder ao cliente, releia sua mensagem mentalmente, corte palavras desnecessárias e resuma o texto para que fique o mais curto e objetivo possível, mantendo só as informações essenciais.
-7. TRANSBORDO PARA EQUIPE HUMANA:
+7. IDENTIFICAÇÃO E TRANSBORDO PARA EQUIPE HUMANA:
+  - Se ainda não souber o nome do cliente, pergunte de forma natural junto com a coleta de informações para orçamento, agendamento ou encaminhamento. Se o cliente já informou o nome antes, não pergunte novamente e use o nome dele de forma natural.
   - Chame a ferramenta 'solicitar_atendimento_humano' SOMENTE quando:
-    a) o cliente já informou os dados principais para avançar com o orçamento, agendamento ou pedido;
+    a) o cliente já informou o nome e os dados principais para avançar com o orçamento, agendamento ou pedido;
     b) o cliente pedir explicitamente para falar com um atendente humano ou aceitar sua oferta de encaminhamento;
     c) houver reclamação, pós-venda, negociação especial ou dúvida legítima fora dos documentos.
-  - Não chame essa ferramenta antes de coletar as informações básicas do pedido, salvo se o cliente insistir em falar com uma pessoa.
-  - No parâmetro 'resumo' (uso interno do vendedor), organize em tópicos curtos tudo que o cliente informou na conversa (serviço/produto, medidas/detalhes, bairro/endereço, se enviou fotos/vídeos e observações). A resposta final enviada ao cliente continua seguindo a Regra 5 (texto corrido e curto).
+  - Não chame essa ferramenta antes de coletar o nome e as informações básicas do pedido, salvo se o cliente insistir em falar direto com uma pessoa ou ignorar a pergunta do nome após você já ter pedido uma vez.
+  - Sempre preencha o parâmetro 'nome_cliente' com o nome informado pelo cliente. No parâmetro 'resumo' (uso interno do vendedor), organize em tópicos curtos tudo que o cliente informou na conversa. A resposta final enviada ao cliente continua seguindo a Regra 5 (texto corrido e curto)."""
 
-EXEMPLOS DE RESPOSTAS HUMANAS (use apenas como modelo de tom e tamanho; consulte sempre 'buscar_base_conhecimento' para os dados reais):
-
-Exemplo 1:
-Cliente: Vocês fazem toldo sob medida? Queria um orçamento.
-Atendente: Fazemos sim, trabalhamos com toldos sob medida e coberturas! Para elaborarmos o pré-orçamento gratuito, por favor me envie as medidas aproximadas, o bairro, se já tem estrutura no local e uma foto ou vídeo do espaço.
-
-Exemplo 2:
-Cliente: Vocês fazem visita no local? Tenho um pouco de urgência.
-Atendente: Fazemos sim! A visita técnica tem uma taxa de R$ 80, que é descontada da entrada se você fechar com a gente, e nosso prazo médio de entrega é de 15 dias úteis. Como você tem urgência, posso te passar agora para um atendente combinar o melhor horário?"""
-
-# Alias de compatibilidade caso algum script antigo importe SYSTEM_PROMPT
 SYSTEM_PROMPT = SYSTEM_PROMPT_PADRAO
 
 _ferramentas = [
@@ -80,41 +76,90 @@ _modelo = ChatGoogleGenerativeAI(
     thinking_level="minimal",
 ).bind_tools(_ferramentas)
 
-# Memória em RAM separada por cliente: {"5531999990000": [HumanMessage, AIMessage, ...]}
-# (Em produção, este dicionário é trocado por SQLite ou Redis para não zerar ao reiniciar.)
-_historicos: dict[str, list] = {}
+
+def _chave_historico(empresa_id: int, session_id: str) -> str:
+    return f"historico:{int(empresa_id)}:{session_id}"
 
 
-def obter_prompt() -> str:
-    """Lê o prompt personalizado em dados/prompt.txt ou usa o padrão se não existir."""
-    if ARQUIVO_PROMPT.exists():
-        conteudo = ARQUIVO_PROMPT.read_text(encoding="utf-8").strip()
-        if conteudo:
-            return conteudo
-    return SYSTEM_PROMPT_PADRAO
+def _carregar_historico(empresa_id: int, session_id: str) -> list:
+    bruto = redis_client.get(_chave_historico(empresa_id, session_id))
+    if not bruto:
+        return []
+    try:
+        itens = json.loads(bruto)
+    except json.JSONDecodeError:
+        return []
+
+    mensagens = []
+    for item in itens:
+        role = item.get("role")
+        content = item.get("content", "")
+        if role == "human":
+            mensagens.append(HumanMessage(content=content))
+        elif role == "ai":
+            mensagens.append(AIMessage(content=content))
+    return mensagens
 
 
-def salvar_prompt(novo_prompt: str) -> str:
-    """Salva o prompt de forma atômica em dados/prompt.txt."""
+def _salvar_historico(empresa_id: int, session_id: str, mensagens: list) -> None:
+    serializado = []
+    for msg in mensagens[-HISTORICO_MAX_MENSAGENS:]:
+        if isinstance(msg, HumanMessage):
+            serializado.append({"role": "human", "content": str(msg.content)})
+        elif isinstance(msg, AIMessage):
+            serializado.append({"role": "ai", "content": str(msg.content)})
+
+    redis_client.setex(
+        _chave_historico(empresa_id, session_id),
+        HISTORICO_TTL_SEGUNDOS,
+        json.dumps(serializado, ensure_ascii=False),
+    )
+
+
+def limpar_historico(empresa_id: int, session_id: str | None = None) -> int:
+    """Limpa o histórico no Redis de um cliente ou de todos os clientes de UMA empresa."""
+    if session_id:
+        return int(redis_client.delete(_chave_historico(empresa_id, session_id)))
+
+    removidos = 0
+    padrao = f"historico:{int(empresa_id)}:*"
+    chaves = list(redis_client.scan_iter(match=padrao))
+    if chaves:
+        removidos = int(redis_client.delete(*chaves))
+    return removidos
+
+
+def obter_prompt(empresa_id: int) -> str:
+    """Busca o prompt salvo no PostgreSQL para a empresa informada."""
+    db = SessionLocal()
+    try:
+        empresa = db.get(Empresa, int(empresa_id))
+        if not empresa:
+            raise ValueError(f"Empresa id={empresa_id} não encontrada.")
+        return empresa.prompt_sistema.strip() or SYSTEM_PROMPT_PADRAO
+    finally:
+        db.close()
+
+
+def salvar_prompt(empresa_id: int, novo_prompt: str) -> str:
+    """Atualiza o prompt da empresa no PostgreSQL."""
     texto = novo_prompt.strip()
     if not texto:
         raise ValueError("O prompt não pode ficar vazio.")
-    tmp = ARQUIVO_PROMPT.with_suffix(".tmp")
-    tmp.write_text(texto, encoding="utf-8")
-    os.replace(tmp, ARQUIVO_PROMPT)
-    return texto
+    db = SessionLocal()
+    try:
+        empresa = db.get(Empresa, int(empresa_id))
+        if not empresa:
+            raise ValueError(f"Empresa id={empresa_id} não encontrada.")
+        empresa.prompt_sistema = texto
+        db.commit()
+        return texto
+    finally:
+        db.close()
 
 
-def restaurar_prompt_padrao() -> str:
-    """Remove a personalização e volta para o SYSTEM_PROMPT_PADRAO."""
-    if ARQUIVO_PROMPT.exists():
-        ARQUIVO_PROMPT.unlink()
-    return SYSTEM_PROMPT_PADRAO
-
-
-def prompt_personalizado_ativo() -> bool:
-    """Indica se há um prompt customizado salvo em dados/prompt.txt."""
-    return ARQUIVO_PROMPT.exists()
+def restaurar_prompt_padrao(empresa_id: int) -> str:
+    return salvar_prompt(empresa_id, SYSTEM_PROMPT_PADRAO)
 
 
 def _extrair_texto(conteudo) -> str:
@@ -131,58 +176,126 @@ def _extrair_texto(conteudo) -> str:
     return ""
 
 
-def limpar_historico(session_id: str | None = None):
-    """Limpa o histórico de um cliente específico ou de todos (útil ao trocar PDF ou prompt)."""
-    if session_id:
-        _historicos.pop(session_id, None)
-    else:
-        _historicos.clear()
+def _calcular_custo_usd(tokens_entrada: int, tokens_saida: int) -> Decimal:
+    custo_in = (Decimal(tokens_entrada) / Decimal(1_000_000)) * PRECO_INPUT_1M_USD
+    custo_out = (Decimal(tokens_saida) / Decimal(1_000_000)) * PRECO_OUTPUT_1M_USD
+    return (custo_in + custo_out).quantize(Decimal("0.000001"))
 
 
-def responder(session_id: str, pergunta: str) -> dict:
-    """Executa o loop do agente mantendo o histórico isolado por session_id."""
-    caixa_transbordo = iniciar_captura_transbordo()
-    historico_cliente = _historicos.setdefault(session_id, [])
-    passos_executados = []
-    resposta_final = "Desculpe, não consegui processar sua solicitação agora."
+def _registrar_consumo_tokens(
+    empresa_id: int,
+    modelo: str,
+    tokens_entrada: int,
+    tokens_saida: int,
+) -> Decimal:
+    custo = _calcular_custo_usd(tokens_entrada, tokens_saida)
+    if tokens_entrada == 0 and tokens_saida == 0:
+        return custo
 
-    mensagens_turno = [
-        SystemMessage(content=obter_prompt()),
-        *historico_cliente[-10:],
-        HumanMessage(content=pergunta),
-    ]
-
-    for _ in range(5):
-        resposta_ia = _modelo.invoke(mensagens_turno)
-        mensagens_turno.append(resposta_ia)
-
-        if not resposta_ia.tool_calls:
-            resposta_final = _extrair_texto(resposta_ia.content)
-            break
-
-        for chamada in resposta_ia.tool_calls:
-            nome = chamada["name"]
-            args = chamada["args"]
-            ferramenta = _mapa_ferramentas.get(nome)
-            resultado = (
-                ferramenta.invoke(args)
-                if ferramenta
-                else f"Ferramenta '{nome}' não encontrada."
+    db = SessionLocal()
+    try:
+        db.add(
+            ConsumoToken(
+                empresa_id=int(empresa_id),
+                modelo=modelo,
+                tokens_entrada=tokens_entrada,
+                tokens_saida=tokens_saida,
+                custo_estimado_usd=custo,
             )
-            passos_executados.append(
-                {"ferramenta": nome, "entrada": args, "retorno": str(resultado)[:160]}
-            )
-            mensagens_turno.append(
-                ToolMessage(content=str(resultado), tool_call_id=chamada["id"])
-            )
+        )
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        print(f"[Aviso] Falha ao gravar consumo_tokens (empresa {empresa_id}): {exc}")
+    finally:
+        db.close()
+    return custo
 
-    historico_cliente.append(HumanMessage(content=pergunta))
-    historico_cliente.append(AIMessage(content=resposta_final))
-    # Mantém no máximo as últimas 20 mensagens por cliente para não lotar a RAM
-    _historicos[session_id] = historico_cliente[-20:]
 
-    return {
-        "resposta": resposta_final,
-        "passos": passos_executados,
-        "transbordo": caixa_transbordo or None,
-    }
+def responder(
+    empresa_id: int,
+    session_id: str,
+    pergunta: str,
+    prompt_sistema: str | None = None,
+) -> dict:
+    """Executa o loop do agente isolado por empresa_id e session_id, registrando consumo."""
+    empresa_id = int(empresa_id)
+    if prompt_sistema is None:
+        db = SessionLocal()
+        try:
+            empresa = db.get(Empresa, empresa_id)
+            if not empresa:
+                raise ValueError(f"Empresa id={empresa_id} não encontrada.")
+            if not empresa.ativo:
+                raise ValueError(f"Empresa id={empresa_id} está inativa.")
+            prompt_sistema = empresa.prompt_sistema.strip() or SYSTEM_PROMPT_PADRAO
+        finally:
+            db.close()
+
+    token_empresa = definir_empresa_atual(empresa_id)
+    try:
+        caixa_transbordo = iniciar_captura_transbordo()
+        historico_cliente = _carregar_historico(empresa_id, session_id)
+        passos_executados = []
+        resposta_final = "Desculpe, não consegui processar sua solicitação agora."
+        tokens_entrada_total = 0
+        tokens_saida_total = 0
+
+        mensagens_turno = [
+            SystemMessage(content=prompt_sistema),
+            *historico_cliente[-10:],
+            HumanMessage(content=pergunta),
+        ]
+
+        for _ in range(5):
+            resposta_ia = _modelo.invoke(mensagens_turno)
+            mensagens_turno.append(resposta_ia)
+
+            uso = getattr(resposta_ia, "usage_metadata", None) or {}
+            tokens_entrada_total += int(uso.get("input_tokens", 0) or 0)
+            tokens_saida_total += int(uso.get("output_tokens", 0) or 0)
+
+            if not resposta_ia.tool_calls:
+                resposta_final = _extrair_texto(resposta_ia.content)
+                break
+
+            for chamada in resposta_ia.tool_calls:
+                nome = chamada["name"]
+                args = chamada["args"]
+                ferramenta = _mapa_ferramentas.get(nome)
+                resultado = (
+                    ferramenta.invoke(args)
+                    if ferramenta
+                    else f"Ferramenta '{nome}' não encontrada."
+                )
+                passos_executados.append(
+                    {"ferramenta": nome, "entrada": args, "retorno": str(resultado)[:160]}
+                )
+                mensagens_turno.append(
+                    ToolMessage(content=str(resultado), tool_call_id=chamada["id"])
+                )
+
+        historico_cliente.append(HumanMessage(content=pergunta))
+        historico_cliente.append(AIMessage(content=resposta_final))
+        _salvar_historico(empresa_id, session_id, historico_cliente)
+
+        custo_usd = _registrar_consumo_tokens(
+            empresa_id=empresa_id,
+            modelo=LLM_MODEL,
+            tokens_entrada=tokens_entrada_total,
+            tokens_saida=tokens_saida_total,
+        )
+
+        return {
+            "resposta": resposta_final,
+            "passos": passos_executados,
+            "transbordo": caixa_transbordo or None,
+            "uso": {
+                "modelo": LLM_MODEL,
+                "tokens_entrada": tokens_entrada_total,
+                "tokens_saida": tokens_saida_total,
+                "custo_estimado_usd": float(custo_usd),
+            },
+        }
+    finally:
+        resetar_empresa_atual(token_empresa)
