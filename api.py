@@ -1,837 +1,319 @@
 import asyncio
-import hmac
-import json
 import os
-import threading
+import re
 import time
-from datetime import datetime, time as dt_time
 from pathlib import Path
-from zoneinfo import ZoneInfo
+from typing import Optional
 
-import httpx
 from dotenv import load_dotenv
-from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query
+from fastapi import (
+    BackgroundTasks,
+    Depends,
+    FastAPI,
+    File,
+    HTTPException,
+    Query,
+    UploadFile,
+    status,
+)
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
-from langchain_core.messages import HumanMessage
-from langchain_google_genai import ChatGoogleGenerativeAI
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from sqlalchemy import func
+from sqlalchemy.orm import Session
 
+import evolution_client
+import whatsapp_service as ws
+from auth import (
+    criar_token_acesso,
+    exigir_superadmin,
+    gerar_hash_senha,
+    obter_usuario_atual,
+    resolver_empresa_autorizada,
+    verificar_senha,
+)
+from criar_db import criar_db, pasta_base_empresa
+from database import Base, SessionLocal, engine, get_db, redis_client
 from ferramentas import recarregar_db
+from models import Atendimento, ConsumoToken, Documento, Empresa, Usuario
 from motor import (
-    LLM_MODEL,
+    SYSTEM_PROMPT_PADRAO,
     limpar_historico,
-    obter_prompt,
-    prompt_personalizado_ativo,
     responder,
     restaurar_prompt_padrao,
-    salvar_prompt,
 )
 
 load_dotenv()
 
-BASE_DIR = Path(__file__).resolve().parent
-PASTA_DADOS = BASE_DIR / "dados"
-PASTA_DADOS.mkdir(exist_ok=True)
-ARQUIVO_ESTADO = PASTA_DADOS / "estado_atendimento.json"
+WEBHOOK_VERIFY_TOKEN = os.getenv("WEBHOOK_VERIFY_TOKEN", "agente_rag_bh_2026")
+WEBHOOK_SECRET_TOKEN = os.getenv("WEBHOOK_SECRET_TOKEN", "").strip()
 
-# --- Configurações Meta Cloud API (mantidas como fallback) ---
-WHATSAPP_TOKEN = os.getenv("WHATSAPP_TOKEN", "")
-WHATSAPP_PHONE_NUMBER_ID = os.getenv("WHATSAPP_PHONE_NUMBER_ID", "")
-WEBHOOK_VERIFY_TOKEN = os.getenv("WEBHOOK_VERIFY_TOKEN", "meu_token_secreto")
-WHATSAPP_API_VERSION = os.getenv("WHATSAPP_API_VERSION", "v25.0")
+app = FastAPI(title="Agente RAG WhatsApp SaaS (Multi-Tenant)", version="2.0.0")
 
-# --- Configurações Evolution API (Docker local) ---
-EVOLUTION_URL = os.getenv("EVOLUTION_URL", "http://localhost:8080").rstrip("/")
-EVOLUTION_API_KEY = os.getenv("EVOLUTION_API_KEY", "agente-rag-chave-2026")
-EVOLUTION_INSTANCE = os.getenv("EVOLUTION_INSTANCE", "agente-rag")
-
-# --- Regras de Proteção e Atendimento ---
-PAUSA_HUMANA_HORAS = float(os.getenv("PAUSA_HUMANA_HORAS", "48"))
-DEBOUNCE_SEGUNDOS = float(os.getenv("DEBOUNCE_SEGUNDOS", "10"))
-DIGITANDO_MIN_SEGUNDOS = float(os.getenv("DIGITANDO_MIN_SEGUNDOS", "1.5"))
-DIGITANDO_MAX_MS = int(os.getenv("DIGITANDO_MAX_MS", "6000"))
-MAX_IDADE_MENSAGEM_SEGUNDOS = int(os.getenv("MAX_IDADE_MENSAGEM_SEGUNDOS", "90"))
-NUMERO_ADMIN_ENV = os.getenv("NUMERO_ADMIN", "").strip()
-ADMIN_SENHA = os.getenv("ADMIN_SENHA", "").strip()
-
-# --- Transbordo para Equipe / Vendedor ---
-DESTINO_EQUIPE = os.getenv("DESTINO_EQUIPE", "").strip()
-PAUSAR_APOS_TRANSBORDO = (
-    os.getenv("PAUSAR_APOS_TRANSBORDO", "true").strip().lower() == "true"
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
-# --- Controle de Horário de Funcionamento ---
-HORARIO_ATIVO = os.getenv("HORARIO_ATIVO", "false").strip().lower() == "true"
-FUSO_HORARIO = os.getenv("FUSO_HORARIO", "America/Sao_Paulo").strip()
-MODO_FORA_HORARIO = os.getenv("MODO_FORA_HORARIO", "atender_com_aviso").strip().lower()
-HORARIO_SEMANA = os.getenv("HORARIO_SEMANA", "08:00-18:00")
-HORARIO_SABADO = os.getenv("HORARIO_SABADO", "08:00-12:00")
-HORARIO_DOMINGO = os.getenv("HORARIO_DOMINGO", "")
-DESCRICAO_HORARIO = os.getenv(
-    "DESCRICAO_HORARIO",
-    "segunda a sexta das 08h às 18h e sábado das 08h às 12h",
-)
-COOLDOWN_AVISO_FECHADO_HORAS = float(os.getenv("COOLDOWN_AVISO_FECHADO_HORAS", "6"))
-MENSAGEM_FORA_HORARIO = os.getenv(
-    "MENSAGEM_FORA_HORARIO",
-    (
-        f"Olá! No momento nossa loja está fechada. Nosso horário de atendimento é "
-        f"de {DESCRICAO_HORARIO}. Pode deixar sua mensagem aqui que retornaremos assim que abrirmos!"
-    ),
-)
+# Garante tabelas criadas ao subir a API
+Base.metadata.create_all(bind=engine)
+
+# Buffers de debounce em RAM indexados por (empresa_id, sessao)
+_buffers_texto: dict[tuple[int, str], list[str]] = {}
+_buffers_midia: dict[tuple[int, str], dict[str, int]] = {}
+_destinos_jid: dict[tuple[int, str], str] = {}
+_tarefas_debounce: dict[tuple[int, str], asyncio.Task] = {}
 
 
-def normalizar_numero_br(telefone: str) -> str:
-    """Padroniza números brasileiros para 55 + DDD + 9 + 8 dígitos."""
-    digitos = "".join(filter(str.isdigit, telefone))
-    if len(digitos) in (10, 11) and not digitos.startswith("55"):
-        digitos = f"55{digitos}"
-    if digitos.startswith("55") and len(digitos) == 12:
-        return f"{digitos[:4]}9{digitos[4:]}"
-    return digitos
-
-
-# Lista branca opcional para testes (se preenchida no .env, só responde a estes números)
-_raw_testes = os.getenv("NUMEROS_TESTE", "").strip()
-NUMEROS_TESTE: set[str] = {
-    normalizar_numero_br(n) for n in _raw_testes.split(",") if n.strip()
-}
-
-# --- Estruturas em memória (protegidas contra concorrência) ---
-_lock_estado = threading.Lock()
-_ids_processados: dict[str, float] = {}
-_ids_enviados_pelo_bot: dict[str, float] = {}
-_ultimos_textos_bot: dict[str, list[tuple[str, float]]] = {}
-_historico_checado_sessoes: set[str] = set()
-_ultimo_aviso_fechado: dict[str, float] = {}
-
-# Buffers de agrupamento (debounce)
-_buffers_texto: dict[str, list[str]] = {}
-_buffers_midia: dict[str, dict[str, int]] = {}
-_buffers_jid: dict[str, str] = {}
-_timers_debounce: dict[str, asyncio.Task] = {}
-
-# Modelo dedicado apenas para transcrever áudios (sem ferramentas acopladas)
-_modelo_transcricao = ChatGoogleGenerativeAI(
-    model=LLM_MODEL,
-    thinking_level="minimal",
-)
-
-app = FastAPI(
-    title="API Agente Universal RAG",
-    description="Backend do agente para WhatsApp com controle de atendimento humano, horário, transbordo, prompt editável, proteção admin e debounce.",
-    version="2.4.0",
-)
+# =========================================================
+# SCHEMAS PYDANTIC
+# =========================================================
+class LoginRequest(BaseModel):
+    email: str
+    senha: str
 
 
 class MensagemEntrada(BaseModel):
-    telefone: str
+    telefone: str = Field(default="teste_painel")
     mensagem: str
 
 
-class PromptEntrada(BaseModel):
-    prompt: str
-    limpar_memorias: bool = True
+class EmpresaCreate(BaseModel):
+    nome: str
+    slug: str
+    evolution_instance: str
+    prompt_sistema: str = SYSTEM_PROMPT_PADRAO
+    destino_equipe: Optional[str] = None
+    limite_mensagens_mes: int = 1000
+    criar_instancia_evolution: bool = False
+    admin_nome: Optional[str] = None
+    admin_email: Optional[str] = None
+    admin_senha: Optional[str] = None
 
 
-def verificar_senha_admin(x_admin_key: str = Header(default="")):
-    """Exige o cabeçalho X-Admin-Key nas rotas /admin quando ADMIN_SENHA estiver definida."""
-    if not ADMIN_SENHA:
-        return
-    if not hmac.compare_digest(x_admin_key, ADMIN_SENHA):
-        raise HTTPException(status_code=401, detail="Senha administrativa inválida.")
+class EmpresaUpdate(BaseModel):
+    nome: Optional[str] = None
+    evolution_instance: Optional[str] = None
+    limite_mensagens_mes: Optional[int] = None
+    ativo: Optional[bool] = None
 
 
-# =========================================================
-# CONTROLE DE HORÁRIO DE FUNCIONAMENTO
-# =========================================================
-def _agora_local() -> datetime:
-    try:
-        return datetime.now(ZoneInfo(FUSO_HORARIO))
-    except Exception as erro:
-        print(
-            f"[AVISO] Fuso horário '{FUSO_HORARIO}' indisponível ({erro}); "
-            f"usando hora local do servidor."
-        )
-        return datetime.now()
+class UsuarioCreate(BaseModel):
+    empresa_id: Optional[int] = None
+    nome: str
+    email: str
+    senha: str
+    papel: str = "cliente"  # superadmin | cliente
 
 
-def _esta_no_intervalo(intervalos: str, agora_hora: dt_time) -> bool:
-    if not intervalos.strip():
-        return False
-    for bloco in intervalos.split(","):
-        bloco = bloco.strip()
-        if "-" not in bloco:
-            continue
-        try:
-            inicio_str, fim_str = bloco.split("-", 1)
-            h_ini, m_ini = map(int, inicio_str.strip().split(":"))
-            h_fim, m_fim = map(int, fim_str.strip().split(":"))
-            if dt_time(h_ini, m_ini) <= agora_hora < dt_time(h_fim, m_fim):
-                return True
-        except ValueError:
-            continue
-    return False
+class ConfigEmpresaUpdate(BaseModel):
+    prompt_sistema: Optional[str] = None
+    destino_equipe: Optional[str] = None
+    pausar_apos_transbordo: Optional[bool] = None
+    pausa_humana_horas: Optional[int] = None
+    debounce_segundos: Optional[int] = None
+    horario_ativo: Optional[bool] = None
+    fuso_horario: Optional[str] = None
+    modo_fora_horario: Optional[str] = None
+    horario_semana: Optional[str] = None
+    horario_sabado: Optional[str] = None
+    horario_domingo: Optional[str] = None
+    descricao_horario: Optional[str] = None
+    cooldown_aviso_fechado_horas: Optional[int] = None
+    modo_teste: Optional[bool] = None
+    numeros_teste: Optional[str] = None
+    limpar_historicos: bool = False
 
 
-def loja_esta_aberta() -> bool:
-    if not HORARIO_ATIVO:
-        return True
-    agora = _agora_local()
-    dia_semana = agora.weekday()  # 0=Seg ... 4=Sex, 5=Sáb, 6=Dom
-    hora_atual = agora.time()
-
-    if dia_semana <= 4:
-        return _esta_no_intervalo(HORARIO_SEMANA, hora_atual)
-    if dia_semana == 5:
-        return _esta_no_intervalo(HORARIO_SABADO, hora_atual)
-    return _esta_no_intervalo(HORARIO_DOMINGO, hora_atual)
-
-
-def _deve_enviar_aviso_fechado(sessao: str) -> bool:
-    agora = time.time()
-    cooldown_seg = COOLDOWN_AVISO_FECHADO_HORAS * 3600
-    ultimo = _ultimo_aviso_fechado.get(sessao, 0.0)
-    if (agora - ultimo) < cooldown_seg:
-        return False
-    _ultimo_aviso_fechado[sessao] = agora
-    return True
-
-
-def _prefixo_fora_horario(sessao: str) -> str:
-    if loja_esta_aberta() or MODO_FORA_HORARIO != "atender_com_aviso":
-        return ""
-    if _deve_enviar_aviso_fechado(sessao):
-        return (
-            f"[Aviso do sistema: a loja está FECHADA agora (horário de atendimento: "
-            f"{DESCRICAO_HORARIO}). Avise o cliente de forma breve e natural que estamos "
-            f"fora do expediente e que a equipe humana retornará no próximo horário comercial, "
-            f"mas continue ajudando agora mesmo com dúvidas ou coletando os dados para "
-            f"adiantar o atendimento.]"
-        )
-    return (
-        "[Aviso do sistema: a loja continua FECHADA, mas você já avisou este cliente "
-        "recentemente. NÃO repita o aviso de loja fechada; apenas continue o atendimento "
-        "normalmente sem prometer retorno humano imediato.]"
-    )
+def _serializar_empresa(emp: Empresa) -> dict:
+    return {
+        "id": emp.id,
+        "nome": emp.nome,
+        "slug": emp.slug,
+        "evolution_instance": emp.evolution_instance,
+        "prompt_sistema": emp.prompt_sistema,
+        "destino_equipe": emp.destino_equipe,
+        "pausar_apos_transbordo": emp.pausar_apos_transbordo,
+        "pausa_humana_horas": emp.pausa_humana_horas,
+        "debounce_segundos": emp.debounce_segundos,
+        "horario_ativo": emp.horario_ativo,
+        "fuso_horario": emp.fuso_horario,
+        "modo_fora_horario": emp.modo_fora_horario,
+        "horario_semana": emp.horario_semana,
+        "horario_sabado": emp.horario_sabado,
+        "horario_domingo": emp.horario_domingo,
+        "descricao_horario": emp.descricao_horario,
+        "cooldown_aviso_fechado_horas": emp.cooldown_aviso_fechado_horas,
+        "modo_teste": emp.modo_teste,
+        "numeros_teste": emp.numeros_teste,
+        "limite_mensagens_mes": emp.limite_mensagens_mes,
+        "ativo": emp.ativo,
+    }
 
 
 # =========================================================
-# PERSISTÊNCIA DO ESTADO DE PAUSAS EM DISCO (JSON)
+# DEBOUNCE, ÁUDIO E COMANDOS ADMIN VIA WHATSAPP
 # =========================================================
-def _carregar_estado() -> dict:
-    padrao = {"pausados_temporarios": {}, "pausados_permanentes": []}
-    if not ARQUIVO_ESTADO.exists():
-        return padrao
-    try:
-        dados = json.loads(ARQUIVO_ESTADO.read_text(encoding="utf-8"))
-        return {
-            "pausados_temporarios": dict(dados.get("pausados_temporarios", {})),
-            "pausados_permanentes": list(dados.get("pausados_permanentes", [])),
-        }
-    except Exception as erro:
-        print(f"[AVISO] Falha ao ler {ARQUIVO_ESTADO.name}: {erro}")
-        return padrao
-
-
-def _salvar_estado(estado: dict):
-    tmp = ARQUIVO_ESTADO.with_suffix(".tmp")
-    tmp.write_text(json.dumps(estado, indent=2, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, ARQUIVO_ESTADO)
-
-
-def pausar_temporariamente(sessao: str, horas: float | None = None):
-    """Pausa o bot para o cliente com janela renovável (padrão: 48h)."""
-    horas = PAUSA_HUMANA_HORAS if horas is None else horas
-    expira_em = time.time() + (horas * 3600)
-    with _lock_estado:
-        estado = _carregar_estado()
-        estado["pausados_temporarios"][sessao] = expira_em
-        _salvar_estado(estado)
-
-
-def pausar_permanentemente(sessao: str):
-    """Adiciona o número na pausa fixa (clientes em obra, fornecedores, contatos pessoais)."""
-    with _lock_estado:
-        estado = _carregar_estado()
-        if sessao not in estado["pausados_permanentes"]:
-            estado["pausados_permanentes"].append(sessao)
-        estado["pausados_temporarios"].pop(sessao, None)
-        _salvar_estado(estado)
-
-
-def reativar_bot(sessao: str):
-    """Remove qualquer pausa (temporária ou permanente) e volta a permitir o bot."""
-    with _lock_estado:
-        estado = _carregar_estado()
-        estado["pausados_temporarios"].pop(sessao, None)
-        if sessao in estado["pausados_permanentes"]:
-            estado["pausados_permanentes"].remove(sessao)
-        _salvar_estado(estado)
-    _historico_checado_sessoes.add(sessao)
-
-
-def obter_motivo_pausa(sessao: str) -> str | None:
-    """Retorna o motivo se o bot estiver pausado para este número, ou None se liberado."""
-    agora = time.time()
-    with _lock_estado:
-        estado = _carregar_estado()
-        if sessao in estado["pausados_permanentes"]:
-            return "pausa_permanente"
-
-        expira_em = estado["pausados_temporarios"].get(sessao)
-        if expira_em:
-            if agora < expira_em:
-                restante_h = (expira_em - agora) / 3600
-                return f"pausa_humana ({restante_h:.1f}h restantes)"
-            # Expirou: limpa automaticamente do arquivo
-            estado["pausados_temporarios"].pop(sessao, None)
-            _salvar_estado(estado)
-    return None
-
-
-def listar_pausados() -> dict:
-    """Lista apenas pausas ativas (limpando temporárias já vencidas)."""
-    agora = time.time()
-    with _lock_estado:
-        estado = _carregar_estado()
-        ativos_temp = {
-            num: round((exp - agora) / 3600, 1)
-            for num, exp in estado["pausados_temporarios"].items()
-            if exp > agora
-        }
-        return {
-            "pausados_permanentes": sorted(estado["pausados_permanentes"]),
-            "pausados_temporarios_horas_restantes": ativos_temp,
-            "modo_teste_ativo": bool(NUMEROS_TESTE),
-            "numeros_teste": sorted(NUMEROS_TESTE),
-            "loja_aberta": loja_esta_aberta(),
-        }
-
-
-# =========================================================
-# AUXILIARES DE SEGURANÇA E DETECÇÃO DE HUMANO
-# =========================================================
-def _extrair_texto_llm(conteudo) -> str:
-    if isinstance(conteudo, str):
-        return conteudo
-    if isinstance(conteudo, list):
-        partes = []
-        for bloco in conteudo:
-            if isinstance(bloco, str):
-                partes.append(bloco)
-            elif isinstance(bloco, dict) and bloco.get("type") == "text":
-                partes.append(bloco.get("text", ""))
-        return "".join(partes)
-    return ""
-
-
-def _extrair_timestamp(data: dict) -> int | None:
-    ts = data.get("messageTimestamp")
-    if isinstance(ts, dict):
-        ts = ts.get("low")
-    try:
-        return int(ts) if ts is not None else None
-    except (ValueError, TypeError):
-        return None
-
-
-def _ja_processada(msg_id: str) -> bool:
-    """Evita processar webhooks duplicados reenviados pela Evolution API."""
-    if not msg_id:
-        return False
-    agora = time.time()
-    # Limpa IDs com mais de 10 minutos para não crescer infinito
-    expirados = [k for k, v in _ids_processados.items() if agora - v > 600]
-    for k in expirados:
-        _ids_processados.pop(k, None)
-
-    if msg_id in _ids_processados:
-        return True
-    _ids_processados[msg_id] = agora
-    return False
-
-
-def _registrar_envio_bot_previo(sessao: str, texto: str):
-    """Registra o texto antes do POST para evitar corrida caso o webhook chegue antes da resposta HTTP."""
-    agora = time.time()
-    lista = _ultimos_textos_bot.get(sessao, [])
-    lista = [(t, ts) for t, ts in lista if agora - ts < 30]
-    lista.append((texto.strip(), agora))
-    _ultimos_textos_bot[sessao] = lista
-
-
-def _foi_mensagem_do_bot(sessao: str, msg_id: str, texto: str) -> bool:
-    agora = time.time()
-    # Limpa caches antigos
-    for k in [k for k, v in _ids_enviados_pelo_bot.items() if agora - v > 600]:
-        _ids_enviados_pelo_bot.pop(k, None)
-
-    if msg_id and msg_id in _ids_enviados_pelo_bot:
-        return True
-
-    texto_limpo = texto.strip()
-    if texto_limpo and sessao in _ultimos_textos_bot:
-        for t, ts in _ultimos_textos_bot[sessao]:
-            if agora - ts < 30 and t == texto_limpo:
-                if msg_id:
-                    _ids_enviados_pelo_bot[msg_id] = agora
-                return True
-    return False
-
-
-def _cancelar_debounce(sessao: str):
-    """Cancela resposta pendente caso um humano assuma a conversa durante a janela de espera."""
-    tarefa = _timers_debounce.pop(sessao, None)
+def _cancelar_debounce(empresa_id: int, sessao: str) -> None:
+    chave = (empresa_id, sessao)
+    tarefa = _tarefas_debounce.pop(chave, None)
     if tarefa and not tarefa.done():
         tarefa.cancel()
-    _buffers_texto.pop(sessao, None)
-    _buffers_midia.pop(sessao, None)
-    _buffers_jid.pop(sessao, None)
+    _buffers_texto.pop(chave, None)
+    _buffers_midia.pop(chave, None)
+    _destinos_jid.pop(chave, None)
 
 
-def cliente_teve_atendimento_humano_recente(remote_jid: str, sessao: str) -> bool:
-    """
-    Na primeira mensagem de um número desde que o servidor ligou, consulta a Evolution API
-    para detectar se já existia conversa humana recente (últimas PAUSA_HUMANA_HORAS).
-    """
-    if sessao in _historico_checado_sessoes:
-        return False
-    _historico_checado_sessoes.add(sessao)
-
-    url = f"{EVOLUTION_URL}/chat/findMessages/{EVOLUTION_INSTANCE}"
-    headers = {"apikey": EVOLUTION_API_KEY, "Content-Type": "application/json"}
-    payload = {"where": {"key": {"remoteJid": remote_jid}}, "limit": 10}
-
-    try:
-        resp = httpx.post(url, headers=headers, json=payload, timeout=10)
-        if resp.status_code >= 400:
-            return False
-        dados = resp.json()
-
-        # Suporta formatos diferentes retornados entre builds da Evolution v2
-        if isinstance(dados, list):
-            registros = dados
-        else:
-            msgs = dados.get("messages", dados)
-            registros = msgs.get("records", []) if isinstance(msgs, dict) else []
-
-        limite_segundos = PAUSA_HUMANA_HORAS * 3600
-        agora = time.time()
-
-        for item in registros:
-            key = item.get("key", {})
-            if not key.get("fromMe"):
-                continue
-            msg_id = key.get("id", "")
-            if msg_id in _ids_enviados_pelo_bot:
-                continue
-            ts = _extrair_timestamp(item)
-            if ts and (agora - ts) <= limite_segundos:
-                pausar_temporariamente(sessao)
-                print(
-                    f"[HISTÓRICO DETECTADO] Atendimento humano recente para {sessao}. "
-                    f"Bot pausado automaticamente por {PAUSA_HUMANA_HORAS:.0f}h."
-                )
-                return True
-    except Exception as erro:
-        print(f"[AVISO] Não foi possível consultar histórico prévio de {sessao}: {erro}")
-
-    return False
-
-
-# =========================================================
-# META CLOUD API (mantida sem alterações)
-# =========================================================
-def enviar_mensagem_whatsapp(telefone_destino: str, texto: str):
-    """Envia a resposta de volta ao cliente pela WhatsApp Cloud API (Meta)."""
-    telefone_destino = normalizar_numero_br(telefone_destino)
-
-    if not WHATSAPP_TOKEN or not WHATSAPP_PHONE_NUMBER_ID:
-        print(f"[SIMULAÇÃO WHATSAPP -> {telefone_destino}]: {texto}")
-        return
-
-    url = f"https://graph.facebook.com/{WHATSAPP_API_VERSION}/{WHATSAPP_PHONE_NUMBER_ID}/messages"
-    headers = {
-        "Authorization": f"Bearer {WHATSAPP_TOKEN}",
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "messaging_product": "whatsapp",
-        "to": telefone_destino,
-        "type": "text",
-        "text": {"body": texto},
-    }
-    try:
-        resp = httpx.post(url, headers=headers, json=payload, timeout=15)
-        resp.raise_for_status()
-        print(f"[WHATSAPP ENVIADO -> {telefone_destino}] OK")
-    except httpx.HTTPStatusError as erro:
-        print(
-            f"[ERRO META -> {telefone_destino}]: "
-            f"{erro.response.status_code} - {erro.response.text}"
-        )
-    except Exception as erro:
-        print(f"[ERRO INTERNO -> {telefone_destino}]: {erro}")
-
-
-def processar_e_responder_whatsapp(telefone: str, texto_cliente: str):
-    """Roda em segundo plano: consulta o agente e devolve pela Meta."""
-    try:
-        sessao = normalizar_numero_br(telefone)
-        resultado = responder(session_id=sessao, pergunta=texto_cliente)
-        enviar_mensagem_whatsapp(sessao, resultado["resposta"])
-    except Exception as erro:
-        print(f"[ERRO NO MOTOR RAG -> {telefone}]: {erro}")
-
-
-# =========================================================
-# EVOLUTION API — ENVIO, TRANSBORDO, MÍDIA, TRANSCRIÇÃO E DEBOUNCE
-# =========================================================
-def desembrulhar_mensagem(msg: dict) -> dict:
-    """Remove envelopes de mensagens temporárias ou visualização única."""
-    if not isinstance(msg, dict):
-        return {}
-    for envelope in ("ephemeralMessage", "viewOnceMessage", "viewOnceMessageV2"):
-        if envelope in msg and isinstance(msg[envelope], dict):
-            msg = msg[envelope].get("message", {}) or {}
-    return msg
-
-
-def extrair_texto_evolution(msg: dict) -> str:
-    """Extrai texto de mensagens comuns ou respostas."""
-    return (
-        msg.get("conversation")
-        or msg.get("extendedTextMessage", {}).get("text")
-        or ""
-    ).strip()
-
-
-def enviar_mensagem_evolution(destino: str, sessao: str, texto: str):
-    """Envia mensagem pela Evolution API e marca como envio do próprio bot."""
-    url = f"{EVOLUTION_URL}/message/sendText/{EVOLUTION_INSTANCE}"
-    headers = {
-        "apikey": EVOLUTION_API_KEY,
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "number": destino,
-        "text": texto,
-    }
-    _registrar_envio_bot_previo(sessao, texto)
-    try:
-        resp = httpx.post(url, headers=headers, json=payload, timeout=30)
-        resp.raise_for_status()
-        retorno = resp.json()
-        msg_id = retorno.get("key", {}).get("id")
-        if msg_id:
-            _ids_enviados_pelo_bot[msg_id] = time.time()
-        print(f"[EVOLUTION ENVIADO -> {sessao}] OK")
-    except httpx.HTTPStatusError as erro:
-        print(
-            f"[ERRO EVOLUTION -> {sessao}]: "
-            f"{erro.response.status_code} - {erro.response.text}"
-        )
-    except Exception as erro:
-        print(f"[ERRO INTERNO EVOLUTION -> {sessao}]: {erro}")
-
-
-def notificar_equipe_evolution(sessao_cliente: str, transbordo: dict):
-    """Envia resumo estruturado do lead para o vendedor ou grupo da equipe no WhatsApp."""
-    destino = DESTINO_EQUIPE or NUMERO_ADMIN_ENV
-    if not destino:
-        print("[AVISO TRANSBORDO] Configure DESTINO_EQUIPE ou NUMERO_ADMIN no .env.")
-        return
-
-    destino_envio = destino if "@" in destino else normalizar_numero_br(destino)
-    sessao_destino = destino_envio.split("@")[0].split(":")[0]
-    horario = _agora_local().strftime("%d/%m %H:%M")
-    aviso_expediente = (
-        "" if loja_esta_aberta() else "\n🌙 _Recebido fora do horário comercial_"
-    )
-    link_wa = (
-        f"https://wa.me/{sessao_cliente}"
-        if sessao_cliente.isdigit()
-        else sessao_cliente
-    )
-
-    mensagem = (
-        f"🔔 *NOVO ATENDIMENTO PARA EQUIPE* ({horario}){aviso_expediente}\n\n"
-        f"• *Cliente:* {transbordo.get('nome_cliente', 'Não informado')}\n"
-        f"• *WhatsApp:* {link_wa}\n"
-        f"• *Motivo:* {transbordo.get('motivo', 'Atendimento humano')}\n\n"
-        f"*Resumo:*\n{transbordo.get('resumo', '')}"
-    )
-    print(f"[TRANSBORDO -> {sessao_destino}] Notificando equipe sobre {sessao_cliente}...")
-    enviar_mensagem_evolution(destino_envio, sessao_destino, mensagem)
-
-
-def enviar_presenca_evolution(
-    destino: str, presenca: str = "composing", delay_ms: int = DIGITANDO_MAX_MS
-):
-    """Ativa ou encerra o status 'digitando...' no WhatsApp pela Evolution API."""
-    url = f"{EVOLUTION_URL}/chat/sendPresence/{EVOLUTION_INSTANCE}"
-    headers = {
-        "apikey": EVOLUTION_API_KEY,
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "number": destino,
-        "presence": presenca,
-        "delay": delay_ms,
-    }
-    try:
-        resp = httpx.post(
-            url,
-            headers=headers,
-            json=payload,
-            timeout=max(10, (delay_ms / 1000) + 5),
-        )
-        if resp.status_code >= 400:
-            print(
-                f"[AVISO PRESENÇA -> {destino}]: "
-                f"{resp.status_code} - {resp.text[:160]}"
-            )
-    except Exception as erro:
-        print(f"[AVISO PRESENÇA -> {destino}]: {erro}")
-
-
-def baixar_audio_base64_evolution(
-    key: dict, mimetype_padrao: str = "audio/ogg"
-) -> tuple[str, str]:
-    """Solicita à Evolution API o áudio em base64 para envio ao Gemini."""
-    url = f"{EVOLUTION_URL}/chat/getBase64FromMediaMessage/{EVOLUTION_INSTANCE}"
-    headers = {
-        "apikey": EVOLUTION_API_KEY,
-        "Content-Type": "application/json",
-    }
-    payload = {"message": {"key": key}, "convertToMp4": False}
-    resp = httpx.post(url, headers=headers, json=payload, timeout=30)
-    resp.raise_for_status()
-    dados = resp.json()
-
-    audio_b64 = dados.get("base64", "")
-    if "," in audio_b64:
-        audio_b64 = audio_b64.split(",", 1)[1]
-
-    mime_bruto = dados.get("mimetype") or mimetype_padrao or "audio/ogg"
-    mime_limpo = mime_bruto.split(";")[0].strip()
-    return audio_b64, mime_limpo
-
-
-def transcrever_audio_gemini(audio_base64: str, mime_type: str) -> str:
-    """Usa o Gemini para transcrever o áudio do cliente em português."""
-    mensagem = HumanMessage(
-        content=[
-            {
-                "type": "text",
-                "text": (
-                    "Transcreva fielmente o que a pessoa falou neste áudio em português do Brasil. "
-                    "Retorne apenas o texto falado, sem comentários extras. "
-                    "Se não houver fala audível, retorne vazio."
-                ),
-            },
-            {
-                "type": "media",
-                "mime_type": mime_type,
-                "data": audio_base64,
-            },
-        ]
-    )
-    resposta = _modelo_transcricao.invoke([mensagem])
-    return _extrair_texto_llm(resposta.content).strip()
-
-
-def _agendar_debounce(sessao: str, destino_jid: str):
-    """Reinicia o cronômetro de espera para juntar mensagens picadas do mesmo cliente."""
-    _buffers_jid[sessao] = destino_jid
-    tarefa_anterior = _timers_debounce.get(sessao)
+def _agendar_debounce(empresa_id: int, sessao: str, destino_jid: str, segundos: int) -> None:
+    chave = (empresa_id, sessao)
+    _destinos_jid[chave] = destino_jid
+    tarefa_anterior = _tarefas_debounce.get(chave)
     if tarefa_anterior and not tarefa_anterior.done():
         tarefa_anterior.cancel()
-    _timers_debounce[sessao] = asyncio.create_task(_executar_apos_debounce(sessao))
+    _tarefas_debounce[chave] = asyncio.create_task(
+        _executar_apos_debounce(empresa_id, sessao, max(1, int(segundos or 8)))
+    )
 
 
-async def _executar_apos_debounce(sessao: str):
-    """Aguarda a janela de silêncio, junta tudo o que chegou e responde uma única vez."""
+async def _executar_apos_debounce(empresa_id: int, sessao: str, segundos: int) -> None:
+    chave = (empresa_id, sessao)
     try:
-        await asyncio.sleep(DEBOUNCE_SEGUNDOS)
+        await asyncio.sleep(segundos)
     except asyncio.CancelledError:
         return
 
-    # Verifica novamente se um humano assumiu durante a espera
-    if obter_motivo_pausa(sessao):
-        _cancelar_debounce(sessao)
-        return
+    textos = _buffers_texto.pop(chave, [])
+    midias = _buffers_midia.pop(chave, {})
+    destino_jid = _destinos_jid.pop(chave, sessao)
+    _tarefas_debounce.pop(chave, None)
 
-    textos = _buffers_texto.pop(sessao, [])
-    midias = _buffers_midia.pop(sessao, {})
-    destino_jid = _buffers_jid.pop(sessao, "")
-    _timers_debounce.pop(sessao, None)
-
-    if not destino_jid or (not textos and not midias):
-        return
-
-    # Modo aviso_fixo (caso configurado no .env): não aciona o Gemini fora do expediente
-    if not loja_esta_aberta() and MODO_FORA_HORARIO == "aviso_fixo":
-        if _deve_enviar_aviso_fechado(sessao):
-            print(f"[FORA DO HORÁRIO -> {sessao}] Enviando aviso fixo de loja fechada.")
-            await asyncio.to_thread(
-                enviar_mensagem_evolution, destino_jid, sessao, MENSAGEM_FORA_HORARIO
-            )
-        else:
-            print(f"[FORA DO HORÁRIO - COOLDOWN -> {sessao}] Aviso já enviado recentemente.")
-        return
-
-    # Monta uma única entrada consolidada para o motor RAG
-    partes = []
-    prefixo_horario = _prefixo_fora_horario(sessao)
-    if prefixo_horario:
-        partes.append(prefixo_horario)
-
+    partes = list(textos)
     if midias:
-        desc_midias = []
-        if midias.get("foto", 0):
-            qtd = midias["foto"]
-            desc_midias.append("1 foto" if qtd == 1 else f"{qtd} fotos")
-        if midias.get("video", 0):
-            qtd = midias["video"]
-            desc_midias.append("1 vídeo" if qtd == 1 else f"{qtd} vídeos")
-        resumo_midia = " e ".join(desc_midias)
-        partes.append(
-            f"[Aviso do sistema: o cliente enviou {resumo_midia} pelo WhatsApp, que já "
-            f"ficaram salvos no atendimento para a equipe analisar. Você não visualiza "
-            f"imagens/vídeos; confirme o recebimento de forma breve e dê sequência.]"
-        )
+        desc_midias = ", ".join(f"{qtd} {tipo}(s)" for tipo, qtd in midias.items())
+        partes.append(f"[O cliente enviou {desc_midias} pelo WhatsApp]")
 
-    if textos:
-        partes.append("\n".join(textos))
+    mensagem_consolidada = "\n".join(p for p in partes if p).strip()
+    if not mensagem_consolidada:
+        return
 
-    entrada_unificada = "\n".join(partes)
-    print(f"[DEBOUNCE DISPARADO -> {sessao}]: {entrada_unificada}")
-
-    inicio_geracao = time.monotonic()
-
-    # Dispara o "digitando..." em paralelo enquanto o motor RAG gera a resposta
-    asyncio.create_task(
-        asyncio.to_thread(
-            enviar_presenca_evolution, destino_jid, "composing", DIGITANDO_MAX_MS
-        )
-    )
-
+    db = SessionLocal()
     try:
-        resultado = await asyncio.to_thread(responder, sessao, entrada_unificada)
-
-        # Garante tempo mínimo de "digitando..." mesmo em respostas muito rápidas (ex.: "Oi")
-        tempo_gasto = time.monotonic() - inicio_geracao
-        if tempo_gasto < DIGITANDO_MIN_SEGUNDOS:
-            await asyncio.sleep(DIGITANDO_MIN_SEGUNDOS - tempo_gasto)
-
-        # Última checagem antes de enviar: garante que nenhum humano entrou enquanto a IA pensava
-        if obter_motivo_pausa(sessao):
-            asyncio.create_task(
-                asyncio.to_thread(enviar_presenca_evolution, destino_jid, "paused", 100)
-            )
-            print(f"[ENVIO ABORTADO] Humano assumiu {sessao} durante geração da resposta.")
+        empresa = db.get(Empresa, empresa_id)
+        if not empresa or not empresa.ativo:
+            return
+        if ws.obter_motivo_pausa(empresa.id, sessao):
+            return
+        if ws.empresa_atingiu_limite_mensal(db, empresa):
+            print(f"[LIMITE MENSAL] Empresa {empresa.id} ({empresa.nome}) atingiu o limite.")
             return
 
-        await asyncio.to_thread(
-            enviar_mensagem_evolution, destino_jid, sessao, resultado["resposta"]
+        # Modo fora do horário com aviso fixo (não chama IA)
+        if not ws.loja_esta_aberta(empresa) and empresa.modo_fora_horario == "aviso_fixo":
+            aviso = ws.prefixo_fora_horario(empresa, sessao)
+            if aviso:
+                await asyncio.to_thread(ws.enviar_mensagem_evolution, empresa, destino_jid, sessao, aviso)
+            return
+
+        await asyncio.to_thread(ws.enviar_presenca_evolution, empresa, destino_jid, "composing")
+
+        resultado = await asyncio.to_thread(
+            responder,
+            empresa.id,
+            sessao,
+            mensagem_consolidada,
+            empresa.prompt_sistema,
         )
 
-        transbordo = resultado.get("transbordo")
-        if transbordo:
-            await asyncio.to_thread(notificar_equipe_evolution, sessao, transbordo)
-            if PAUSAR_APOS_TRANSBORDO:
-                pausar_temporariamente(sessao)
-                print(
-                    f"[TRANSBORDO CONCLUÍDO -> {sessao}] Equipe notificada e bot "
-                    f"pausado por {PAUSA_HUMANA_HORAS:.0f}h."
-                )
-    except Exception as erro:
-        asyncio.create_task(
-            asyncio.to_thread(enviar_presenca_evolution, destino_jid, "paused", 100)
+        prefixo = ws.prefixo_fora_horario(empresa, sessao)
+        texto_final = f"{prefixo}{resultado['resposta']}".strip()
+
+        await asyncio.to_thread(
+            ws.enviar_mensagem_evolution,
+            empresa,
+            destino_jid,
+            sessao,
+            texto_final,
         )
-        print(f"[ERRO NO MOTOR RAG (EVOLUTION) -> {sessao}]: {erro}")
+
+        if resultado.get("transbordo"):
+            await asyncio.to_thread(
+                ws.notificar_equipe_evolution,
+                empresa,
+                sessao,
+                resultado["transbordo"],
+            )
+    except Exception as erro:
+        print(f"[ERRO DEBOUNCE empresa={empresa_id} sessao={sessao}]: {erro}")
+    finally:
+        db.close()
 
 
 async def _transcrever_e_enfileirar_audio(
-    destino_jid: str, sessao: str, key: dict, audio_info: dict
-):
-    """Transcreve o áudio em thread separada e joga o texto no mesmo agrupamento (debounce)."""
+    empresa_id: int,
+    destino_jid: str,
+    sessao: str,
+    key: dict,
+    audio_msg: dict,
+    debounce_segundos: int,
+) -> None:
+    db = SessionLocal()
     try:
-        mime_padrao = audio_info.get("mimetype", "audio/ogg")
-        audio_b64, mime_limpo = await asyncio.to_thread(
-            baixar_audio_base64_evolution, key, mime_padrao
-        )
-        if not audio_b64:
-            await asyncio.to_thread(
-                enviar_mensagem_evolution,
-                destino_jid,
-                sessao,
-                "Não consegui baixar seu áudio agora. Pode digitar ou enviar novamente, por favor?",
-            )
+        empresa = db.get(Empresa, empresa_id)
+        if not empresa or not empresa.ativo:
             return
-
-        transcricao = await asyncio.to_thread(
-            transcrever_audio_gemini, audio_b64, mime_limpo
+        mime_padrao = audio_msg.get("mimetype") or "audio/ogg"
+        audio_b64, mime_limpo = await asyncio.to_thread(
+            ws.baixar_audio_base64_evolution, empresa, key, mime_padrao
         )
+        transcricao = await asyncio.to_thread(ws.transcrever_audio_gemini, audio_b64, mime_limpo)
         if not transcricao:
             await asyncio.to_thread(
-                enviar_mensagem_evolution,
+                ws.enviar_mensagem_evolution,
+                empresa,
                 destino_jid,
                 sessao,
-                "Não consegui entender o áudio com clareza. Pode enviar novamente ou escrever sua mensagem?",
+                "Não consegui entender o áudio, pode mandar em texto ou gravar novamente?",
             )
             return
-
-        print(f"[EVOLUTION ÁUDIO TRANSCRITO <- {sessao}]: {transcricao}")
-        if obter_motivo_pausa(sessao):
-            return
-
-        _buffers_texto.setdefault(sessao, []).append(transcricao)
-        _agendar_debounce(sessao, destino_jid)
+        print(f"[ÁUDIO TRANSCRITO empresa={empresa_id} <- {sessao}]: {transcricao}")
+        _buffers_texto.setdefault((empresa_id, sessao), []).append(transcricao)
+        _agendar_debounce(empresa_id, sessao, destino_jid, debounce_segundos)
     except Exception as erro:
-        print(f"[ERRO AO PROCESSAR ÁUDIO -> {sessao}]: {erro}")
-        await asyncio.to_thread(
-            enviar_mensagem_evolution,
-            destino_jid,
-            sessao,
-            "Tive um probleminha para ouvir seu áudio agora. Pode digitar sua mensagem, por favor?",
-        )
+        print(f"[ERRO ÁUDIO empresa={empresa_id} <- {sessao}]: {erro}")
+    finally:
+        db.close()
 
 
-# =========================================================
-# COMANDOS DE CONTROLE PELO CHAT "VOCÊ MESMO" NO WHATSAPP
-# =========================================================
-def _processar_comando_admin(destino_jid: str, sessao_admin: str, texto: str):
+def _processar_comando_admin(empresa: Empresa, destino_jid: str, sessao_admin: str, texto: str) -> None:
     partes = texto.strip().split()
     cmd = partes[0].lower()
-    alvo = normalizar_numero_br(partes[1]) if len(partes) > 1 else ""
+    alvo = ws.normalizar_numero_br(partes[1]) if len(partes) > 1 else ""
 
     if cmd == "#status":
-        dados = listar_pausados()
+        dados = ws.listar_pausados(empresa)
         temp = dados["pausados_temporarios_horas_restantes"]
         perm = dados["pausados_permanentes"]
-        status_loja = (
-            "ABERTA" if dados["loja_aberta"] else f"FECHADA ({MODO_FORA_HORARIO})"
-        )
-        status_transbordo = "CONFIGURADO" if (DESTINO_EQUIPE or NUMERO_ADMIN_ENV) else "NÃO CONFIGURADO"
+        status_loja = "ABERTA" if dados["loja_aberta"] else f"FECHADA ({empresa.modo_fora_horario})"
         linhas = [
-            "*Status do Agente*",
+            f"*Status do Agente — {empresa.nome}*",
             f"• Loja agora: {status_loja}",
-            f"• Transbordo equipe: {status_transbordo}",
-            f"• Modo teste: {'ATIVO (' + ', '.join(dados['numeros_teste']) + ')' if dados['modo_teste_ativo'] else 'DESATIVADO (produção)'}",
-            f"• Pausas 48h ativas ({len(temp)}): "
+            f"• Transbordo equipe: {'CONFIGURADO' if empresa.destino_equipe else 'NÃO CONFIGURADO'}",
+            f"• Modo teste: {'ATIVO (' + ', '.join(dados['numeros_teste']) + ')' if dados['modo_teste_ativo'] else 'DESATIVADO'}",
+            f"• Pausas temporárias ({len(temp)}): "
             + (", ".join(f"{n} ({h}h)" for n, h in temp.items()) or "nenhuma"),
             f"• Pausas permanentes ({len(perm)}): " + (", ".join(perm) or "nenhuma"),
             "",
             "Comandos: `#pausar NUM`, `#fixar NUM`, `#bot NUM`, `#status`",
         ]
-        enviar_mensagem_evolution(destino_jid, sessao_admin, "\n".join(linhas))
+        ws.enviar_mensagem_evolution(empresa, destino_jid, sessao_admin, "\n".join(linhas))
         return
 
     if not alvo:
-        enviar_mensagem_evolution(
+        ws.enviar_mensagem_evolution(
+            empresa,
             destino_jid,
             sessao_admin,
             "Informe o número com DDD. Ex.: `#fixar 31999990000` ou `#bot 31999990000`.",
@@ -839,30 +321,20 @@ def _processar_comando_admin(destino_jid: str, sessao_admin: str, texto: str):
         return
 
     if cmd == "#pausar":
-        pausar_temporariamente(alvo)
-        _cancelar_debounce(alvo)
-        enviar_mensagem_evolution(
-            destino_jid,
-            sessao_admin,
-            f"Bot pausado por {PAUSA_HUMANA_HORAS:.0f}h para *{alvo}*.",
-        )
+        horas = empresa.pausa_humana_horas or 48
+        ws.pausar_temporariamente(empresa.id, alvo, horas)
+        _cancelar_debounce(empresa.id, alvo)
+        ws.enviar_mensagem_evolution(empresa, destino_jid, sessao_admin, f"Bot pausado por {horas}h para *{alvo}*.")
     elif cmd == "#fixar":
-        pausar_permanentemente(alvo)
-        _cancelar_debounce(alvo)
-        enviar_mensagem_evolution(
-            destino_jid,
-            sessao_admin,
-            f"Bot pausado *permanentemente* para *{alvo}*.",
-        )
+        ws.pausar_permanentemente(empresa.id, alvo)
+        _cancelar_debounce(empresa.id, alvo)
+        ws.enviar_mensagem_evolution(empresa, destino_jid, sessao_admin, f"Bot pausado *permanentemente* para *{alvo}*.")
     elif cmd == "#bot":
-        reativar_bot(alvo)
-        enviar_mensagem_evolution(
-            destino_jid,
-            sessao_admin,
-            f"Bot *reativado* para *{alvo}*.",
-        )
+        ws.reativar_bot(empresa.id, alvo)
+        ws.enviar_mensagem_evolution(empresa, destino_jid, sessao_admin, f"Bot *reativado* para *{alvo}*.")
     else:
-        enviar_mensagem_evolution(
+        ws.enviar_mensagem_evolution(
+            empresa,
             destino_jid,
             sessao_admin,
             "Comando não reconhecido. Use: `#pausar NUM`, `#fixar NUM`, `#bot NUM` ou `#status`.",
@@ -870,150 +342,511 @@ def _processar_comando_admin(destino_jid: str, sessao_admin: str, texto: str):
 
 
 # =========================================================
-# ROTAS GERAIS E DE ADMINISTRAÇÃO
+# HEALTH E AUTENTICAÇÃO
 # =========================================================
 @app.get("/health")
-def status():
+def health(db: Session = Depends(get_db)):
+    total_empresas = db.query(Empresa).count()
+    redis_ok = False
+    try:
+        redis_ok = bool(redis_client.ping())
+    except Exception:
+        pass
     return {
         "status": "online",
-        "modo_teste": bool(NUMEROS_TESTE),
-        "horario_ativo": HORARIO_ATIVO,
-        "loja_aberta": loja_esta_aberta(),
-        "modo_fora_horario": MODO_FORA_HORARIO,
-        "transbordo_configurado": bool(DESTINO_EQUIPE or NUMERO_ADMIN_ENV),
-        "prompt_personalizado": prompt_personalizado_ativo(),
-        "admin_protegido": bool(ADMIN_SENHA),
+        "modo": "multi-tenant",
+        "empresas_cadastradas": total_empresas,
+        "redis_ok": redis_ok,
     }
 
 
-@app.post("/chat")
-def simular_chat(dados: MensagemEntrada, notificar_equipe: bool = False):
-    """
-    Rota direta para testar o agente simulando diferentes números de WhatsApp.
-    Use ?notificar_equipe=true se quiser disparar a notificação real de transbordo na Evolution API.
-    """
-    sessao = normalizar_numero_br(dados.telefone)
-    aberta = loja_esta_aberta()
-
-    if not aberta and MODO_FORA_HORARIO == "aviso_fixo":
-        resp_texto = (
-            MENSAGEM_FORA_HORARIO
-            if _deve_enviar_aviso_fechado(sessao)
-            else "[COOLDOWN] Aviso de loja fechada já enviado recentemente."
+@app.post("/auth/login")
+def login(dados: LoginRequest, db: Session = Depends(get_db)):
+    email = dados.email.strip().lower()
+    usuario = db.query(Usuario).filter(Usuario.email == email).first()
+    if not usuario or not usuario.ativo or not verificar_senha(dados.senha, usuario.senha_hash):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="E-mail ou senha inválidos.",
         )
-        return {
-            "telefone": dados.telefone,
-            "loja_aberta": aberta,
-            "resposta": resp_texto,
-            "transbordo": None,
-            "bastidores": [],
-        }
-
-    prefixo = _prefixo_fora_horario(sessao)
-    entrada = f"{prefixo}\n{dados.mensagem}" if prefixo else dados.mensagem
-    resultado = responder(session_id=sessao, pergunta=entrada)
-    transbordo = resultado.get("transbordo")
-
-    if transbordo and notificar_equipe:
-        notificar_equipe_evolution(sessao, transbordo)
-
+    token = criar_token_acesso(usuario)
     return {
-        "telefone": dados.telefone,
-        "loja_aberta": aberta,
-        "resposta": resultado["resposta"],
-        "transbordo": transbordo,
-        "bastidores": resultado["passos"],
+        "access_token": token,
+        "token_type": "bearer",
+        "usuario": {
+            "id": usuario.id,
+            "nome": usuario.nome,
+            "email": usuario.email,
+            "papel": usuario.papel,
+            "empresa_id": usuario.empresa_id,
+        },
     }
 
 
-@app.delete("/chat/{telefone}")
-def resetar_conversa(telefone: str):
-    """Apaga o histórico de um número específico."""
-    sessao = normalizar_numero_br(telefone)
-    limpar_historico(sessao)
-    _ultimo_aviso_fechado.pop(sessao, None)
-    return {"status": f"Histórico de {telefone} limpo."}
-
-
-@app.get("/admin/pausados", dependencies=[Depends(verificar_senha_admin)])
-def ver_pausados():
-    """Mostra todos os números pausados (48h e permanentes) e status do modo teste."""
-    return listar_pausados()
-
-
-@app.post("/admin/pausar/{telefone}", dependencies=[Depends(verificar_senha_admin)])
-def admin_pausar(telefone: str, permanente: bool = False):
-    """Pausa o bot para um número (use ?permanente=true para clientes em obra/fornecedores)."""
-    sessao = normalizar_numero_br(telefone)
-    if permanente:
-        pausar_permanentemente(sessao)
-        tipo = "permanente"
-    else:
-        pausar_temporariamente(sessao)
-        tipo = f"{PAUSA_HUMANA_HORAS:.0f}h"
-    _cancelar_debounce(sessao)
-    return {"status": f"Bot pausado ({tipo}) para {sessao}."}
-
-
-@app.post("/admin/reativar/{telefone}", dependencies=[Depends(verificar_senha_admin)])
-def admin_reativar(telefone: str):
-    """Reativa o bot imediatamente para um número."""
-    sessao = normalizar_numero_br(telefone)
-    reativar_bot(sessao)
-    return {"status": f"Bot reativado para {sessao}."}
-
-
-@app.post("/admin/recarregar", dependencies=[Depends(verificar_senha_admin)])
-def admin_recarregar():
-    """Recarrega o banco vetorial ChromaDB e limpa históricos em RAM após atualizar PDF."""
-    recarregar_db()
-    limpar_historico()
-    _ultimo_aviso_fechado.clear()
-    return {"status": "Base vetorial e históricos recarregados."}
-
-
-@app.get("/admin/prompt", dependencies=[Depends(verificar_senha_admin)])
-def admin_obter_prompt():
-    """Retorna o prompt ativo (personalizado ou padrão)."""
+@app.get("/auth/me")
+def me(usuario: Usuario = Depends(obter_usuario_atual)):
     return {
-        "prompt": obter_prompt(),
-        "personalizado": prompt_personalizado_ativo(),
-    }
-
-
-@app.post("/admin/prompt", dependencies=[Depends(verificar_senha_admin)])
-def admin_salvar_prompt(dados: PromptEntrada):
-    """Salva o prompt personalizado em dados/prompt.txt e opcionalmente limpa memórias."""
-    try:
-        salvo = salvar_prompt(dados.prompt)
-    except ValueError as erro:
-        raise HTTPException(status_code=400, detail=str(erro))
-
-    if dados.limpar_memorias:
-        limpar_historico()
-    return {
-        "status": "Prompt atualizado com sucesso.",
-        "tamanho": len(salvo),
-        "memorias_limpas": dados.limpar_memorias,
-    }
-
-
-@app.post("/admin/prompt/restaurar", dependencies=[Depends(verificar_senha_admin)])
-def admin_restaurar_prompt():
-    """Restaura o SYSTEM_PROMPT_PADRAO e limpa históricos em RAM."""
-    padrao = restaurar_prompt_padrao()
-    limpar_historico()
-    return {
-        "status": "Prompt restaurado para o padrão.",
-        "prompt": padrao,
+        "id": usuario.id,
+        "nome": usuario.nome,
+        "email": usuario.email,
+        "papel": usuario.papel,
+        "empresa_id": usuario.empresa_id,
     }
 
 
 # =========================================================
-# WEBHOOK META
+# ROTAS SUPER ADMIN (GESTÃO DO SAAS)
+# =========================================================
+@app.get("/admin/empresas")
+def admin_listar_empresas(
+    _: Usuario = Depends(exigir_superadmin),
+    db: Session = Depends(get_db),
+):
+    empresas = db.query(Empresa).order_by(Empresa.id.asc()).all()
+    resultado = []
+    for emp in empresas:
+        totais = (
+            db.query(
+                func.count(ConsumoToken.id),
+                func.coalesce(func.sum(ConsumoToken.tokens_entrada), 0),
+                func.coalesce(func.sum(ConsumoToken.tokens_saida), 0),
+                func.coalesce(func.sum(ConsumoToken.custo_estimado_usd), 0),
+            )
+            .filter(ConsumoToken.empresa_id == emp.id)
+            .first()
+        )
+        item = _serializar_empresa(emp)
+        item["consumo"] = {
+            "requisicoes": int(totais[0] or 0),
+            "tokens_entrada": int(totais[1] or 0),
+            "tokens_saida": int(totais[2] or 0),
+            "custo_estimado_usd": float(totais[3] or 0),
+        }
+        resultado.append(item)
+    return {"empresas": resultado}
+
+
+@app.post("/admin/empresas", status_code=201)
+async def admin_criar_empresa(
+    dados: EmpresaCreate,
+    _: Usuario = Depends(exigir_superadmin),
+    db: Session = Depends(get_db),
+):
+    slug = re.sub(r"[^a-z0-9-]+", "-", dados.slug.strip().lower()).strip("-")
+    instancia = dados.evolution_instance.strip()
+
+    if db.query(Empresa).filter((Empresa.slug == slug) | (Empresa.evolution_instance == instancia)).first():
+        raise HTTPException(
+            status_code=409,
+            detail="Já existe uma empresa com esse slug ou evolution_instance.",
+        )
+
+    empresa = Empresa(
+        nome=dados.nome.strip(),
+        slug=slug,
+        evolution_instance=instancia,
+        prompt_sistema=dados.prompt_sistema.strip() or SYSTEM_PROMPT_PADRAO,
+        destino_equipe=ws.normalizar_numero_br(dados.destino_equipe) if dados.destino_equipe else None,
+        limite_mensagens_mes=dados.limite_mensagens_mes,
+        ativo=True,
+    )
+    db.add(empresa)
+    db.commit()
+    db.refresh(empresa)
+
+    pasta_base_empresa(empresa.id)
+
+    usuario_criado = None
+    if dados.admin_email and dados.admin_senha:
+        email_u = dados.admin_email.strip().lower()
+        if db.query(Usuario).filter(Usuario.email == email_u).first():
+            raise HTTPException(status_code=409, detail="E-mail do usuário já cadastrado.")
+        u = Usuario(
+            empresa_id=empresa.id,
+            nome=(dados.admin_nome or empresa.nome).strip(),
+            email=email_u,
+            senha_hash=gerar_hash_senha(dados.admin_senha),
+            papel="cliente",
+            ativo=True,
+        )
+        db.add(u)
+        db.commit()
+        usuario_criado = {"id": u.id, "email": u.email, "papel": u.papel}
+
+    evolution_info = None
+    if dados.criar_instancia_evolution:
+        try:
+            evolution_info = await asyncio.to_thread(evolution_client.criar_instancia, instancia, True)
+        except Exception as erro:
+            evolution_info = {"erro": str(erro)}
+
+    return {
+        "empresa": _serializar_empresa(empresa),
+        "usuario": usuario_criado,
+        "evolution": evolution_info,
+    }
+
+
+@app.patch("/admin/empresas/{empresa_id}")
+def admin_atualizar_empresa(
+    empresa_id: int,
+    dados: EmpresaUpdate,
+    _: Usuario = Depends(exigir_superadmin),
+    db: Session = Depends(get_db),
+):
+    empresa = db.get(Empresa, empresa_id)
+    if not empresa:
+        raise HTTPException(status_code=404, detail="Empresa não encontrada.")
+
+    for campo, valor in dados.model_dump(exclude_none=True).items():
+        setattr(empresa, campo, valor)
+    db.commit()
+    db.refresh(empresa)
+    return {"empresa": _serializar_empresa(empresa)}
+
+
+@app.post("/admin/usuarios", status_code=201)
+def admin_criar_usuario(
+    dados: UsuarioCreate,
+    _: Usuario = Depends(exigir_superadmin),
+    db: Session = Depends(get_db),
+):
+    email = dados.email.strip().lower()
+    if db.query(Usuario).filter(Usuario.email == email).first():
+        raise HTTPException(status_code=409, detail="E-mail já cadastrado.")
+    if dados.papel not in ("superadmin", "cliente"):
+        raise HTTPException(status_code=400, detail="Papel deve ser 'superadmin' ou 'cliente'.")
+    if dados.papel == "cliente" and not dados.empresa_id:
+        raise HTTPException(status_code=400, detail="Usuário 'cliente' precisa de empresa_id.")
+
+    usuario = Usuario(
+        empresa_id=dados.empresa_id if dados.papel == "cliente" else None,
+        nome=dados.nome.strip(),
+        email=email,
+        senha_hash=gerar_hash_senha(dados.senha),
+        papel=dados.papel,
+        ativo=True,
+    )
+    db.add(usuario)
+    db.commit()
+    db.refresh(usuario)
+    return {
+        "id": usuario.id,
+        "nome": usuario.nome,
+        "email": usuario.email,
+        "papel": usuario.papel,
+        "empresa_id": usuario.empresa_id,
+    }
+
+
+# =========================================================
+# ROTAS DA EMPRESA (PAINEL DO CLIENTE OU SUPER ADMIN)
+# =========================================================
+@app.get("/empresa/config")
+def obter_config_empresa(
+    empresa_id: Optional[int] = Query(default=None),
+    usuario: Usuario = Depends(obter_usuario_atual),
+    db: Session = Depends(get_db),
+):
+    empresa = resolver_empresa_autorizada(usuario, db, empresa_id)
+    return _serializar_empresa(empresa)
+
+
+@app.put("/empresa/config")
+def atualizar_config_empresa(
+    dados: ConfigEmpresaUpdate,
+    empresa_id: Optional[int] = Query(default=None),
+    usuario: Usuario = Depends(obter_usuario_atual),
+    db: Session = Depends(get_db),
+):
+    empresa = resolver_empresa_autorizada(usuario, db, empresa_id)
+    payload = dados.model_dump(exclude_none=True)
+    deve_limpar = payload.pop("limpar_historicos", False)
+
+    if "destino_equipe" in payload:
+        payload["destino_equipe"] = ws.normalizar_numero_br(payload["destino_equipe"]) or None
+
+    for campo, valor in payload.items():
+        setattr(empresa, campo, valor)
+
+    db.commit()
+    db.refresh(empresa)
+
+    if deve_limpar:
+        limpar_historico(empresa.id)
+
+    return {"status": "atualizado", "empresa": _serializar_empresa(empresa)}
+
+
+@app.post("/empresa/prompt/restaurar")
+def empresa_restaurar_prompt(
+    empresa_id: Optional[int] = Query(default=None),
+    usuario: Usuario = Depends(obter_usuario_atual),
+    db: Session = Depends(get_db),
+):
+    empresa = resolver_empresa_autorizada(usuario, db, empresa_id)
+    prompt = restaurar_prompt_padrao(empresa.id)
+    limpar_historico(empresa.id)
+    return {"status": "restaurado", "prompt_sistema": prompt}
+
+
+@app.post("/empresa/chat")
+async def empresa_simular_chat(
+    dados: MensagemEntrada,
+    notificar_equipe: bool = False,
+    empresa_id: Optional[int] = Query(default=None),
+    usuario: Usuario = Depends(obter_usuario_atual),
+    db: Session = Depends(get_db),
+):
+    empresa = resolver_empresa_autorizada(usuario, db, empresa_id)
+    resultado = await asyncio.to_thread(
+        responder,
+        empresa.id,
+        dados.telefone,
+        dados.mensagem,
+        empresa.prompt_sistema,
+    )
+    if notificar_equipe and resultado.get("transbordo"):
+        await asyncio.to_thread(
+            ws.notificar_equipe_evolution,
+            empresa,
+            dados.telefone,
+            resultado["transbordo"],
+        )
+    return resultado
+
+
+@app.delete("/empresa/chat/{telefone}")
+def empresa_resetar_chat(
+    telefone: str,
+    empresa_id: Optional[int] = Query(default=None),
+    usuario: Usuario = Depends(obter_usuario_atual),
+    db: Session = Depends(get_db),
+):
+    empresa = resolver_empresa_autorizada(usuario, db, empresa_id)
+    limpar_historico(empresa.id, telefone)
+    return {"status": "historico_limpo", "empresa_id": empresa.id, "telefone": telefone}
+
+
+@app.get("/empresa/documentos")
+def empresa_listar_documentos(
+    empresa_id: Optional[int] = Query(default=None),
+    usuario: Usuario = Depends(obter_usuario_atual),
+    db: Session = Depends(get_db),
+):
+    empresa = resolver_empresa_autorizada(usuario, db, empresa_id)
+    docs = (
+        db.query(Documento)
+        .filter(Documento.empresa_id == empresa.id)
+        .order_by(Documento.enviado_em.desc())
+        .all()
+    )
+    return {
+        "empresa_id": empresa.id,
+        "documentos": [
+            {
+                "id": d.id,
+                "nome_arquivo": d.nome_arquivo,
+                "total_chunks": d.total_chunks,
+                "status": d.status,
+                "enviado_em": d.enviado_em.isoformat() if d.enviado_em else None,
+            }
+            for d in docs
+        ],
+    }
+
+
+@app.post("/empresa/documentos")
+async def empresa_upload_documento(
+    arquivo: UploadFile = File(...),
+    limpar_historicos: bool = True,
+    empresa_id: Optional[int] = Query(default=None),
+    usuario: Usuario = Depends(obter_usuario_atual),
+    db: Session = Depends(get_db),
+):
+    empresa = resolver_empresa_autorizada(usuario, db, empresa_id)
+    nome_seguro = Path(arquivo.filename or "").name
+    if not nome_seguro.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Envie apenas arquivos .pdf.")
+
+    pasta = pasta_base_empresa(empresa.id)
+    destino = pasta / nome_seguro
+    conteudo = await arquivo.read()
+    destino.write_bytes(conteudo)
+
+    resumo = await asyncio.to_thread(criar_db, empresa.id)
+    if limpar_historicos:
+        limpar_historico(empresa.id)
+    return {"status": "indexado", "arquivo": nome_seguro, "resumo": resumo}
+
+
+@app.delete("/empresa/documentos/{nome_arquivo}")
+async def empresa_excluir_documento(
+    nome_arquivo: str,
+    empresa_id: Optional[int] = Query(default=None),
+    usuario: Usuario = Depends(obter_usuario_atual),
+    db: Session = Depends(get_db),
+):
+    empresa = resolver_empresa_autorizada(usuario, db, empresa_id)
+    nome_seguro = Path(nome_arquivo).name
+    alvo = pasta_base_empresa(empresa.id) / nome_seguro
+    if not alvo.exists():
+        raise HTTPException(status_code=404, detail="Arquivo não encontrado.")
+    alvo.unlink()
+    resumo = await asyncio.to_thread(criar_db, empresa.id)
+    limpar_historico(empresa.id)
+    return {"status": "removido", "arquivo": nome_seguro, "resumo": resumo}
+
+
+@app.post("/empresa/recarregar")
+async def empresa_recarregar_base(
+    reindexar: bool = False,
+    empresa_id: Optional[int] = Query(default=None),
+    usuario: Usuario = Depends(obter_usuario_atual),
+    db: Session = Depends(get_db),
+):
+    empresa = resolver_empresa_autorizada(usuario, db, empresa_id)
+    resumo = None
+    if reindexar:
+        resumo = await asyncio.to_thread(criar_db, empresa.id)
+    else:
+        recarregar_db(empresa.id)
+    limpar_historico(empresa.id)
+    return {"status": "recarregado", "empresa_id": empresa.id, "resumo": resumo}
+
+
+@app.get("/empresa/pausados")
+def empresa_ver_pausados(
+    empresa_id: Optional[int] = Query(default=None),
+    usuario: Usuario = Depends(obter_usuario_atual),
+    db: Session = Depends(get_db),
+):
+    empresa = resolver_empresa_autorizada(usuario, db, empresa_id)
+    return ws.listar_pausados(empresa)
+
+
+@app.post("/empresa/pausar/{telefone}")
+def empresa_pausar(
+    telefone: str,
+    permanente: bool = False,
+    empresa_id: Optional[int] = Query(default=None),
+    usuario: Usuario = Depends(obter_usuario_atual),
+    db: Session = Depends(get_db),
+):
+    empresa = resolver_empresa_autorizada(usuario, db, empresa_id)
+    sessao = ws.normalizar_numero_br(telefone)
+    if permanente:
+        ws.pausar_permanentemente(empresa.id, sessao)
+    else:
+        ws.pausar_temporariamente(empresa.id, sessao, empresa.pausa_humana_horas or 48)
+    _cancelar_debounce(empresa.id, sessao)
+    return {"status": "pausado", "telefone": sessao, "permanente": permanente}
+
+
+@app.post("/empresa/reativar/{telefone}")
+def empresa_reativar(
+    telefone: str,
+    empresa_id: Optional[int] = Query(default=None),
+    usuario: Usuario = Depends(obter_usuario_atual),
+    db: Session = Depends(get_db),
+):
+    empresa = resolver_empresa_autorizada(usuario, db, empresa_id)
+    sessao = ws.normalizar_numero_br(telefone)
+    ws.reativar_bot(empresa.id, sessao)
+    return {"status": "reativado", "telefone": sessao}
+
+
+@app.get("/empresa/atendimentos")
+def empresa_listar_atendimentos(
+    limite: int = 50,
+    empresa_id: Optional[int] = Query(default=None),
+    usuario: Usuario = Depends(obter_usuario_atual),
+    db: Session = Depends(get_db),
+):
+    empresa = resolver_empresa_autorizada(usuario, db, empresa_id)
+    itens = (
+        db.query(Atendimento)
+        .filter(Atendimento.empresa_id == empresa.id)
+        .order_by(Atendimento.atualizado_em.desc())
+        .limit(min(limite, 200))
+        .all()
+    )
+    return {
+        "atendimentos": [
+            {
+                "id": a.id,
+                "telefone_cliente": a.telefone_cliente,
+                "nome_cliente": a.nome_cliente,
+                "resumo_transbordo": a.resumo_transbordo,
+                "status": a.status,
+                "atualizado_em": a.atualizado_em.isoformat() if a.atualizado_em else None,
+            }
+            for a in itens
+        ]
+    }
+
+
+@app.get("/empresa/whatsapp/status")
+async def empresa_whatsapp_status(
+    empresa_id: Optional[int] = Query(default=None),
+    usuario: Usuario = Depends(obter_usuario_atual),
+    db: Session = Depends(get_db),
+):
+    empresa = resolver_empresa_autorizada(usuario, db, empresa_id)
+    try:
+        dados = await asyncio.to_thread(evolution_client.status_conexao, empresa.evolution_instance)
+        return {"instance": empresa.evolution_instance, "dados": dados}
+    except Exception as erro:
+        return {"instance": empresa.evolution_instance, "erro": str(erro)}
+
+
+@app.post("/empresa/whatsapp/criar")
+async def empresa_whatsapp_criar(
+    empresa_id: Optional[int] = Query(default=None),
+    usuario: Usuario = Depends(obter_usuario_atual),
+    db: Session = Depends(get_db),
+):
+    empresa = resolver_empresa_autorizada(usuario, db, empresa_id)
+    try:
+        dados = await asyncio.to_thread(evolution_client.criar_instancia, empresa.evolution_instance, True)
+        return {"instance": empresa.evolution_instance, "dados": dados}
+    except Exception as erro:
+        raise HTTPException(status_code=502, detail=str(erro))
+
+
+@app.get("/empresa/whatsapp/qrcode")
+async def empresa_whatsapp_qrcode(
+    empresa_id: Optional[int] = Query(default=None),
+    usuario: Usuario = Depends(obter_usuario_atual),
+    db: Session = Depends(get_db),
+):
+    empresa = resolver_empresa_autorizada(usuario, db, empresa_id)
+    try:
+        dados = await asyncio.to_thread(evolution_client.obter_qrcode, empresa.evolution_instance)
+        return {"instance": empresa.evolution_instance, "dados": dados}
+    except Exception as erro:
+        raise HTTPException(status_code=502, detail=str(erro))
+
+
+@app.post("/empresa/whatsapp/desconectar")
+async def empresa_whatsapp_desconectar(
+    empresa_id: Optional[int] = Query(default=None),
+    usuario: Usuario = Depends(obter_usuario_atual),
+    db: Session = Depends(get_db),
+):
+    empresa = resolver_empresa_autorizada(usuario, db, empresa_id)
+    try:
+        dados = await asyncio.to_thread(evolution_client.desconectar_instancia, empresa.evolution_instance)
+        return {"instance": empresa.evolution_instance, "dados": dados}
+    except Exception as erro:
+        raise HTTPException(status_code=502, detail=str(erro))
+
+
+# =========================================================
+# WEBHOOK META CLOUD API (MANTIDO)
 # =========================================================
 @app.get("/webhook/whatsapp")
-def verificar_webhook(
+def verificar_webhook_meta(
     hub_mode: str = Query(default="", alias="hub.mode"),
     hub_verify_token: str = Query(default="", alias="hub.verify_token"),
     hub_challenge: str = Query(default="", alias="hub.challenge"),
@@ -1024,40 +857,51 @@ def verificar_webhook(
 
 
 @app.post("/webhook/whatsapp")
-async def receber_webhook(payload: dict, background_tasks: BackgroundTasks):
+async def receber_webhook_meta(payload: dict, background_tasks: BackgroundTasks):
     try:
         entrada = payload.get("entry", [{}])[0]
         mudanca = entrada.get("changes", [{}])[0].get("value", {})
-        print(f"[WEBHOOK POST RECEBIDO] chaves={list(mudanca.keys())}")
-
         for status_msg in mudanca.get("statuses", []):
             if status_msg.get("status") == "failed":
-                print(f"[FALHA DE ENTREGA META]: {status_msg.get('errors')}")
+                print(f"[FALHA META]: {status_msg.get('errors')}")
 
-        mensagens = mudanca.get("messages", [])
-        for msg in mensagens:
+        for msg in mudanca.get("messages", []):
             if msg.get("type") == "text":
                 telefone = msg["from"]
                 texto = msg["text"]["body"]
-                print(f"[MENSAGEM RECEBIDA <- {telefone}]: {texto}")
-                background_tasks.add_task(
-                    processar_e_responder_whatsapp, telefone, texto
-                )
+                background_tasks.add_task(ws.processar_e_responder_meta, telefone, texto)
     except Exception as erro:
-        print(f"[ERRO NO PAYLOAD DO WEBHOOK]: {erro}")
-
+        print(f"[ERRO WEBHOOK META]: {erro}")
     return {"status": "recebido"}
 
 
 # =========================================================
-# WEBHOOK EVOLUTION API (COM HUMAN TAKEOVER + DEBOUNCE)
+# WEBHOOK EVOLUTION API (MULTI-TENANT POR INSTÂNCIA)
 # =========================================================
 @app.post("/webhook/evolution")
-async def receber_webhook_evolution(payload: dict):
+async def receber_webhook_evolution(
+    payload: dict,
+    token: str = Query(default=""),
+    db: Session = Depends(get_db),
+):
+    if WEBHOOK_SECRET_TOKEN and token != WEBHOOK_SECRET_TOKEN:
+        raise HTTPException(status_code=403, detail="Token do webhook inválido.")
+
     try:
         evento = str(payload.get("event", "")).lower()
         if evento not in ("messages.upsert", "messages_upsert"):
             return {"status": "ignorado"}
+
+        instancia = str(payload.get("instance", "")).strip()
+        if not instancia:
+            return {"status": "sem_instancia"}
+
+        empresa = db.query(Empresa).filter(Empresa.evolution_instance == instancia).first()
+        if not empresa:
+            print(f"[WEBHOOK] Instância não cadastrada no banco: {instancia}")
+            return {"status": "empresa_nao_encontrada"}
+        if not empresa.ativo:
+            return {"status": "empresa_inativa"}
 
         data = payload.get("data", {})
         if isinstance(data, list):
@@ -1067,109 +911,82 @@ async def receber_webhook_evolution(payload: dict):
         remote_jid = key.get("remoteJid", "")
         msg_id = key.get("id", "")
 
-        # 1) Ignora grupos, status e duplicatas
-        if (
-            not remote_jid
-            or remote_jid.endswith("@g.us")
-            or remote_jid == "status@broadcast"
-        ):
+        if not remote_jid or remote_jid.endswith("@g.us") or remote_jid == "status@broadcast":
             return {"status": "ignorado"}
 
-        if _ja_processada(msg_id):
+        if ws.ja_processada(empresa.id, msg_id):
             return {"status": "duplicada"}
 
-        # 2) Ignora mensagens antigas (sincronização/reconexão do WhatsApp)
-        ts = _extrair_timestamp(data)
-        if ts and (time.time() - ts) > MAX_IDADE_MENSAGEM_SEGUNDOS:
-            print(f"[IGNORADA - ANTIGA] {remote_jid} ({int(time.time() - ts)}s atrás)")
+        ts = ws.extrair_timestamp(data)
+        if ts and (time.time() - ts) > ws.MAX_IDADE_MENSAGEM_SEGUNDOS:
             return {"status": "antiga"}
 
-        # Resolve contas @lid usando remoteJidAlt quando disponível
         jid_real = (
             key.get("remoteJidAlt")
             if remote_jid.endswith("@lid") and key.get("remoteJidAlt")
             else remote_jid
         )
         numero_bruto = jid_real.split("@")[0].split(":")[0]
-        sessao = (
-            normalizar_numero_br(numero_bruto)
-            if numero_bruto.isdigit()
-            else numero_bruto
-        )
+        sessao = ws.normalizar_numero_br(numero_bruto) if numero_bruto.isdigit() else numero_bruto
 
-        # Identifica o número da própria instância (para chat "Você mesmo")
         sender_raw = str(payload.get("sender", ""))
         sender_num = sender_raw.split("@")[0].split(":")[0]
-        sessao_propria = (
-            normalizar_numero_br(sender_num)
-            if sender_num.isdigit()
-            else (normalizar_numero_br(NUMERO_ADMIN_ENV) if NUMERO_ADMIN_ENV else "")
-        )
+        sessao_propria = ws.normalizar_numero_br(sender_num) if sender_num.isdigit() else ""
 
-        msg = desembrulhar_mensagem(data.get("message", {}))
-        texto = extrair_texto_evolution(msg)
+        msg = ws.desembrulhar_mensagem(data.get("message", {}))
+        texto = ws.extrair_texto_evolution(msg)
 
-        # 3) MENSAGENS ENVIADAS PELO PRÓPRIO NÚMERO (fromMe = True)
+        # 1) Mensagens enviadas pelo próprio número da empresa (fromMe = True)
         if key.get("fromMe"):
-            # Se foi o próprio bot quem mandou, não pausa
-            if _foi_mensagem_do_bot(sessao, msg_id, texto):
+            if ws.foi_mensagem_do_bot(empresa.id, sessao, msg_id, texto):
                 return {"status": "echo_bot"}
 
-            # Comandos administrativos enviados no chat "Você mesmo"
             if sessao_propria and sessao == sessao_propria and texto.startswith("#"):
-                await asyncio.to_thread(_processar_comando_admin, jid_real, sessao, texto)
+                await asyncio.to_thread(_processar_comando_admin, empresa, jid_real, sessao, texto)
                 return {"status": "comando_admin"}
 
-            # Qualquer outra mensagem enviada por você a um cliente -> Human Takeover (48h)
             if sessao != sessao_propria:
-                pausar_temporariamente(sessao)
-                _cancelar_debounce(sessao)
-                print(
-                    f"[HUMANO ASSUMIU -> {sessao}] Bot pausado/renovado por "
-                    f"{PAUSA_HUMANA_HORAS:.0f}h."
-                )
+                ws.pausar_temporariamente(empresa.id, sessao, empresa.pausa_humana_horas or 48)
+                _cancelar_debounce(empresa.id, sessao)
+                print(f"[HUMANO ASSUMIU empresa={empresa.id} -> {sessao}]")
                 return {"status": "humano_assumiu"}
 
             return {"status": "ignorado_self"}
 
-        # 4) MENSAGENS RECEBIDAS DE CLIENTES (fromMe = False)
-        # Trava de Modo Teste (se NUMEROS_TESTE estiver preenchido no .env)
-        if NUMEROS_TESTE and sessao not in NUMEROS_TESTE:
-            print(f"[MODO TESTE] Ignorando cliente real: {sessao}")
+        # 2) Mensagens recebidas de clientes (fromMe = False)
+        numeros_teste = ws.parse_numeros_teste(empresa.numeros_teste)
+        if empresa.modo_teste and numeros_teste and sessao not in numeros_teste:
             return {"status": "bloqueado_modo_teste"}
 
-        # Verifica se já está pausado no arquivo local
-        motivo_pausa = obter_motivo_pausa(sessao)
+        motivo_pausa = ws.obter_motivo_pausa(empresa.id, sessao)
         if motivo_pausa:
-            print(f"[BOT PAUSADO <- {sessao}] Motivo: {motivo_pausa}")
-            return {"status": "pausado"}
+            return {"status": "pausado", "motivo": motivo_pausa}
 
-        # Primeira vez que este número fala desde que o servidor subiu:
-        # confere na Evolution API se já havia conversa humana recente nas últimas 48h
         ja_atendido = await asyncio.to_thread(
-            cliente_teve_atendimento_humano_recente, remote_jid, sessao
+            ws.cliente_teve_atendimento_humano_recente, empresa, remote_jid, sessao
         )
         if ja_atendido:
             return {"status": "ja_em_atendimento_humano"}
 
-        # 5) Encaminha texto, áudio ou foto/vídeo para o agrupamento (debounce)
+        debounce_seg = empresa.debounce_segundos or 8
+
         if texto:
-            print(f"[RECEBIDO TEXTO <- {sessao}]: {texto}")
-            _buffers_texto.setdefault(sessao, []).append(texto)
-            _agendar_debounce(sessao, jid_real)
-            return {"status": "enfileirado_texto"}
+            _buffers_texto.setdefault((empresa.id, sessao), []).append(texto)
+            _agendar_debounce(empresa.id, sessao, jid_real, debounce_seg)
+            return {"status": "enfileirado_texto", "empresa_id": empresa.id}
 
         if "audioMessage" in msg:
-            if not loja_esta_aberta() and MODO_FORA_HORARIO == "aviso_fixo":
-                _buffers_texto.setdefault(sessao, []).append("[áudio fora do horário]")
-                _agendar_debounce(sessao, jid_real)
+            if not ws.loja_esta_aberta(empresa) and empresa.modo_fora_horario == "aviso_fixo":
+                _buffers_texto.setdefault((empresa.id, sessao), []).append("[áudio fora do horário]")
+                _agendar_debounce(empresa.id, sessao, jid_real, debounce_seg)
                 return {"status": "enfileirado_fora_horario"}
 
-            print(f"[RECEBIDO ÁUDIO <- {sessao}] transcrevendo...")
             asyncio.create_task(
-                _transcrever_e_enfileirar_audio(jid_real, sessao, key, msg["audioMessage"])
+                _transcrever_e_enfileirar_audio(
+                    empresa.id, jid_real, sessao, key, msg["audioMessage"], debounce_seg
+                )
             )
-            return {"status": "transcrevendo_audio"}
+            return {"status": "transcrevendo_audio", "empresa_id": empresa.id}
 
         if "imageMessage" in msg or "videoMessage" in msg:
             eh_imagem = "imageMessage" in msg
@@ -1177,16 +994,15 @@ async def receber_webhook_evolution(payload: dict):
             conteudo = msg["imageMessage"] if eh_imagem else msg["videoMessage"]
             legenda = (conteudo.get("caption") or "").strip()
 
-            contagem = _buffers_midia.setdefault(sessao, {})
+            contagem = _buffers_midia.setdefault((empresa.id, sessao), {})
             contagem[chave_midia] = contagem.get(chave_midia, 0) + 1
             if legenda:
-                _buffers_texto.setdefault(sessao, []).append(legenda)
+                _buffers_texto.setdefault((empresa.id, sessao), []).append(legenda)
 
-            print(f"[RECEBIDO MÍDIA <- {sessao}]: {chave_midia} | legenda='{legenda}'")
-            _agendar_debounce(sessao, jid_real)
-            return {"status": "enfileirado_midia"}
+            _agendar_debounce(empresa.id, sessao, jid_real, debounce_seg)
+            return {"status": "enfileirado_midia", "empresa_id": empresa.id}
 
         return {"status": "sem_conteudo_suportado"}
     except Exception as erro:
-        print(f"[ERRO NO WEBHOOK EVOLUTION]: {erro}")
+        print(f"[ERRO WEBHOOK EVOLUTION]: {erro}")
         return {"status": "erro"}
