@@ -15,6 +15,8 @@ st.set_page_config(
     page_icon="🤖",
     layout="wide",
 )
+from ui_theme import aplicar_tema_saas
+aplicar_tema_saas()
 
 
 # =========================================================
@@ -439,25 +441,28 @@ def render_aba_pausas(empresa_id: int) -> None:
 def render_aba_whatsapp(empresa_id: int) -> None:
     st.subheader("📱 Conexão WhatsApp (Evolution API)")
 
+    estado_atual = ""
     ok, status_data = api_request("GET", "/empresa/whatsapp/status", params={"empresa_id": empresa_id})
     if ok:
         inst = status_data.get("instance", "-")
         if status_data.get("erro"):
-            st.warning(f"Instância `{inst}` ainda não criada ou Evolution offline: {status_data['erro']}")
+            st.warning(f"Instância `{inst}` ainda não criada ou desconectada: {status_data['erro']}")
         else:
-            estado = (
-                ((status_data.get("dados") or {}).get("instance") or {}).get("state")
-                or str(status_data.get("dados"))
-            )
-            st.info(f"Instância: **{inst}** | Estado atual: **{estado}**")
+            estado_atual = str(
+                ((status_data.get("dados") or {}).get("instance") or {}).get("state") or ""
+            ).lower()
+            if estado_atual == "open":
+                st.success(f"Instância **{inst}** conectada (`open`). Para vincular outro número, use **Trocar número**.")
+            else:
+                st.info(f"Instância: **{inst}** | Estado atual: **{estado_atual or 'desconectado'}**")
     else:
         st.error(status_data)
 
-    c1, c2, c3 = st.columns(3)
+    c1, c2, c3, c4 = st.columns(4)
     qr_b64 = ""
 
-    if c1.button("➕ Criar instância + Webhook"):
-        with st.spinner("Criando instância na Evolution API..."):
+    if c1.button("➕ Criar instância", key=f"btn_criar_ev_{empresa_id}"):
+        with st.spinner("Criando instância e configurando webhook..."):
             ok_c, resp_c = api_request("POST", "/empresa/whatsapp/criar", params={"empresa_id": empresa_id})
         if ok_c:
             st.success("Instância criada e webhook configurado!")
@@ -465,20 +470,49 @@ def render_aba_whatsapp(empresa_id: int) -> None:
         else:
             st.error(resp_c)
 
-    if c2.button("📷 Gerar / Atualizar QR Code", type="primary"):
+    if c2.button("📷 Gerar / Atualizar QR", type="primary", key=f"btn_qr_ev_{empresa_id}"):
         with st.spinner("Solicitando QR Code..."):
             ok_q, resp_q = api_request("GET", "/empresa/whatsapp/qrcode", params={"empresa_id": empresa_id})
         if ok_q:
             qr_b64 = _extrair_base64_qr(resp_q)
             if not qr_b64:
-                st.json(resp_q)
+                estado_qr = (((resp_q.get("dados") or {}).get("instance") or {}).get("state") or "")
+                if str(estado_qr).lower() == "open":
+                    st.info("Este WhatsApp já está conectado (`open`). Clique em **Trocar número** para gerar um novo QR Code.")
+                else:
+                    st.warning("QR Code ainda não disponível. Tente clicar em **Trocar número** para reiniciar a instância.")
         else:
             st.error(resp_q)
 
-    if c3.button("🔌 Desconectar WhatsApp"):
-        ok_d, resp_d = api_request("POST", "/empresa/whatsapp/desconectar", params={"empresa_id": empresa_id})
+    if c3.button("🔄 Trocar número", key=f"btn_trocar_ev_{empresa_id}"):
+        with st.spinner("Removendo sessão antiga, recriando instância e gerando novo QR Code..."):
+            ok_t, resp_t = api_request(
+                "POST",
+                "/empresa/whatsapp/trocar-numero",
+                params={"empresa_id": empresa_id},
+                timeout=45,
+            )
+        if ok_t:
+            qr_b64 = _extrair_base64_qr(resp_t)
+            st.success("Sessão antiga limpa! Escaneie o novo QR Code abaixo com o outro número.")
+            if not qr_b64:
+                st.info("Instância recriada. Clique em **📷 Gerar / Atualizar QR** se a imagem não aparecer abaixo.")
+        else:
+            st.error(resp_t)
+
+    if c4.button("🔗 Atualizar Webhook", key=f"btn_hook_ev_{empresa_id}"):
+        with st.spinner("Aplicando webhook na Evolution API..."):
+            ok_w, resp_w = api_request("POST", "/empresa/whatsapp/webhook", params={"empresa_id": empresa_id})
+        if ok_w:
+            st.success("Webhook atualizado com sucesso!")
+        else:
+            st.error(resp_w)
+
+    if st.button("🔌 Apenas desconectar WhatsApp", key=f"btn_desc_ev_{empresa_id}"):
+        with st.spinner("Encerrando sessão..."):
+            ok_d, resp_d = api_request("POST", "/empresa/whatsapp/desconectar", params={"empresa_id": empresa_id})
         if ok_d:
-            st.success("Sessão desconectada.")
+            st.success("Sessão encerrada com sucesso.")
             st.rerun()
         else:
             st.error(resp_d)
@@ -486,7 +520,11 @@ def render_aba_whatsapp(empresa_id: int) -> None:
     if qr_b64:
         puro = qr_b64.split(",", 1)[1] if "," in qr_b64 else qr_b64
         try:
-            st.image(base64.b64decode(puro), caption="Escaneie no WhatsApp: Aparelhos conectados", width=320)
+            st.image(
+                base64.b64decode(puro),
+                caption="Abra o novo WhatsApp → Aparelhos conectados → Conectar aparelho",
+                width=320,
+            )
         except Exception as exc:
             st.error(f"Não foi possível renderizar o QR Code: {exc}")
 

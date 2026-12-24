@@ -1,4 +1,5 @@
 import os
+import time
 from urllib.parse import quote
 
 import requests
@@ -93,12 +94,48 @@ def status_conexao(instance_name: str) -> dict:
 
 def desconectar_instancia(instance_name: str) -> dict:
     inst = quote(instance_name.strip(), safe="")
-    return _request("DELETE", f"/instance/logout/{inst}")
+    try:
+        return _request("DELETE", f"/instance/logout/{inst}")
+    except RuntimeError as erro:
+        msg = str(erro).lower()
+        if "connection closed" in msg or "404" in msg or "not found" in msg:
+            try:
+                return _request("DELETE", f"/instance/delete/{inst}")
+            except Exception:
+                return {"status": "desconectado", "observacao": "Sessão já estava encerrada."}
+        raise
 
 
 def deletar_instancia(instance_name: str) -> dict:
     inst = quote(instance_name.strip(), safe="")
     return _request("DELETE", f"/instance/delete/{inst}")
+
+
+def resetar_para_novo_numero(instance_name: str) -> dict:
+    """Remove a sessão anterior (mesmo travada), recria a instância, reconfigura o webhook e retorna o novo QR Code."""
+    inst = instance_name.strip()
+    for acao in (desconectar_instancia, deletar_instancia):
+        try:
+            acao(inst)
+        except Exception:
+            pass
+
+    time.sleep(1.5)
+    criada = criar_instancia(inst, configurar_hook=True)
+
+    tem_qr = isinstance(criada, dict) and (
+        criada.get("base64")
+        or (isinstance(criada.get("qrcode"), dict) and criada["qrcode"].get("base64"))
+    )
+    if not tem_qr:
+        time.sleep(1.0)
+        try:
+            qr = obter_qrcode(inst)
+            if isinstance(qr, dict):
+                return qr
+        except Exception:
+            pass
+    return criada
 
 
 def enviar_texto(instance_name: str, numero_ou_jid: str, texto: str) -> dict:

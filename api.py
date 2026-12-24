@@ -922,6 +922,40 @@ async def empresa_whatsapp_desconectar(
         raise HTTPException(status_code=502, detail=str(erro))
 
 
+@app.post("/empresa/whatsapp/trocar-numero")
+async def empresa_whatsapp_trocar_numero(
+    empresa_id: Optional[int] = Query(default=None),
+    usuario: Usuario = Depends(obter_usuario_atual),
+    db: Session = Depends(get_db),
+):
+    empresa = resolver_empresa_autorizada(usuario, db, empresa_id)
+    try:
+        dados = await asyncio.to_thread(
+            evolution_client.resetar_para_novo_numero,
+            empresa.evolution_instance,
+        )
+        return {"instance": empresa.evolution_instance, "dados": dados}
+    except Exception as erro:
+        raise HTTPException(status_code=502, detail=str(erro))
+
+
+@app.post("/empresa/whatsapp/webhook")
+async def empresa_whatsapp_configurar_webhook(
+    empresa_id: Optional[int] = Query(default=None),
+    usuario: Usuario = Depends(obter_usuario_atual),
+    db: Session = Depends(get_db),
+):
+    empresa = resolver_empresa_autorizada(usuario, db, empresa_id)
+    try:
+        dados = await asyncio.to_thread(
+            evolution_client.configurar_webhook,
+            empresa.evolution_instance,
+        )
+        return {"instance": empresa.evolution_instance, "dados": dados}
+    except Exception as erro:
+        raise HTTPException(status_code=502, detail=str(erro))
+
+
 # =========================================================
 # WEBHOOK META CLOUD API (MANTIDO)
 # =========================================================
