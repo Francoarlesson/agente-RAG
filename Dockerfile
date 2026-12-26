@@ -21,6 +21,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 # 6. Só agora copia os seus arquivos .py (se você editar o api.py, não reinstala tudo)
 COPY *.py ./
+COPY .streamlit ./.streamlit
 
 # 7. Garante que as pastas de dados existam dentro do container
 RUN mkdir -p /app/base /app/db /app/dados
