@@ -6,4 +6,4 @@ db/
 dados/
 estado_atendimento.json
 evolution/
-base/*.pdf
+base/
