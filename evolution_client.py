@@ -8,7 +8,9 @@ from dotenv import load_dotenv
 load_dotenv()
 
 EVOLUTION_URL = os.getenv("EVOLUTION_URL", "http://localhost:8080").rstrip("/")
-EVOLUTION_API_KEY = os.getenv("EVOLUTION_API_KEY", "agente-rag-chave-2026")
+EVOLUTION_API_KEY = os.getenv("EVOLUTION_API_KEY", "").strip()
+if not EVOLUTION_API_KEY:
+    raise RuntimeError("EVOLUTION_API_KEY deve estar definida no .env.")
 WEBHOOK_EVOLUTION_URL = os.getenv(
     "WEBHOOK_EVOLUTION_URL",
     "http://agente_api:8000/webhook/evolution",

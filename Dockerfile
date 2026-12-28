@@ -24,7 +24,12 @@ COPY *.py ./
 COPY .streamlit ./.streamlit
 
 # 7. Garante que as pastas de dados existam dentro do container
-RUN mkdir -p /app/base /app/db /app/dados
+RUN groupadd -g 1001 appuser \
+    && useradd -u 1001 -g 1001 -m -s /bin/bash appuser \
+    && mkdir -p /app/base /app/db /app/dados \
+    && chown -R appuser:appuser /app
+
+USER appuser
 
 # 8. Comando padrão (sobrescrito no docker-compose para o container do Streamlit)
 CMD ["uvicorn", "api:app", "--host", "0.0.0.0", "--port", "8000"]

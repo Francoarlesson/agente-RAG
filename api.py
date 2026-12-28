@@ -1,4 +1,7 @@
 import asyncio
+import hashlib
+import hmac
+import json
 import os
 import re
 import shutil
@@ -14,8 +17,10 @@ from fastapi import (
     Depends,
     FastAPI,
     File,
+    Header,
     HTTPException,
     Query,
+    Request,
     UploadFile,
     status,
 )
@@ -48,17 +53,31 @@ from motor import (
 
 load_dotenv()
 
-WEBHOOK_VERIFY_TOKEN = os.getenv("WEBHOOK_VERIFY_TOKEN", "agente_rag_bh_2026")
+WEBHOOK_VERIFY_TOKEN = os.getenv("WEBHOOK_VERIFY_TOKEN", "").strip()
 WEBHOOK_SECRET_TOKEN = os.getenv("WEBHOOK_SECRET_TOKEN", "").strip()
+META_APP_SECRET = os.getenv("META_APP_SECRET", "").strip()
+HABILITAR_DOCS = os.getenv("HABILITAR_DOCS", "false").strip().lower() == "true"
+MAX_PDF_BYTES = int(os.getenv("MAX_PDF_MB", "15")) * 1024 * 1024
+LOGIN_MAX_TENTATIVAS = int(os.getenv("LOGIN_MAX_TENTATIVAS", "10"))
+LOGIN_JANELA_SEGUNDOS = int(os.getenv("LOGIN_JANELA_SEGUNDOS", "900"))
 
-app = FastAPI(title="Agente RAG WhatsApp SaaS (Multi-Tenant)", version="2.0.0")
+app = FastAPI(
+    title="Agente RAG WhatsApp SaaS (Multi-Tenant)",
+    version="2.0.0",
+    docs_url="/docs" if HABILITAR_DOCS else None,
+    redoc_url="/redoc" if HABILITAR_DOCS else None,
+    openapi_url="/openapi.json" if HABILITAR_DOCS else None,
+)
+
+_cors_raw = os.getenv("CORS_ORIGINS", "http://localhost:8501,http://127.0.0.1:8501").strip()
+CORS_ORIGINS = [o.strip() for o in _cors_raw.split(",") if o.strip() and o.strip() != "*"]
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=CORS_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 # Garante tabelas criadas ao subir a API
@@ -366,12 +385,35 @@ def health(db: Session = Depends(get_db)):
 @app.post("/auth/login")
 def login(dados: LoginRequest, db: Session = Depends(get_db)):
     email = dados.email.strip().lower()
+    chave_rl = f"rag:login_fail:{hashlib.sha256(email.encode()).hexdigest()[:24]}"
+    try:
+        tentativas = int(redis_client.get(chave_rl) or 0)
+        if tentativas >= LOGIN_MAX_TENTATIVAS:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Muitas tentativas inválidas. Aguarde alguns minutos e tente novamente.",
+            )
+    except HTTPException:
+        raise
+    except Exception:
+        pass
+
     usuario = db.query(Usuario).filter(Usuario.email == email).first()
     if not usuario or not usuario.ativo or not verificar_senha(dados.senha, usuario.senha_hash):
+        try:
+            atual = redis_client.incr(chave_rl)
+            if atual == 1:
+                redis_client.expire(chave_rl, LOGIN_JANELA_SEGUNDOS)
+        except Exception:
+            pass
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="E-mail ou senha inválidos.",
         )
+    try:
+        redis_client.delete(chave_rl)
+    except Exception:
+        pass
     token = criar_token_acesso(usuario)
     return {
         "access_token": token,
@@ -746,12 +788,19 @@ async def empresa_upload_documento(
 ):
     empresa = resolver_empresa_autorizada(usuario, db, empresa_id)
     nome_seguro = Path(arquivo.filename or "").name
-    if not nome_seguro.lower().endswith(".pdf"):
+    if not nome_seguro or nome_seguro in (".", "..") or not nome_seguro.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Envie apenas arquivos .pdf.")
 
-    pasta = pasta_base_empresa(empresa.id)
-    destino = pasta / nome_seguro
-    conteudo = await arquivo.read()
+    pasta = pasta_base_empresa(empresa.id).resolve()
+    destino = (pasta / nome_seguro).resolve()
+    if destino.parent != pasta:
+        raise HTTPException(status_code=400, detail="Nome de arquivo inválido.")
+
+    conteudo = await arquivo.read(MAX_PDF_BYTES + 1)
+    if len(conteudo) > MAX_PDF_BYTES:
+        raise HTTPException(status_code=413, detail=f"Arquivo excede o limite de {MAX_PDF_BYTES // (1024 * 1024)} MB.")
+    if not conteudo.startswith(b"%PDF-"):
+        raise HTTPException(status_code=400, detail="Arquivo inválido: o conteúdo não é um PDF válido.")
     destino.write_bytes(conteudo)
 
     resumo = await asyncio.to_thread(criar_db, empresa.id)
@@ -769,8 +818,9 @@ async def empresa_excluir_documento(
 ):
     empresa = resolver_empresa_autorizada(usuario, db, empresa_id)
     nome_seguro = Path(nome_arquivo).name
-    alvo = pasta_base_empresa(empresa.id) / nome_seguro
-    if not alvo.exists():
+    pasta = pasta_base_empresa(empresa.id).resolve()
+    alvo = (pasta / nome_seguro).resolve()
+    if alvo.parent != pasta or not alvo.is_file():
         raise HTTPException(status_code=404, detail="Arquivo não encontrado.")
     alvo.unlink()
     resumo = await asyncio.to_thread(criar_db, empresa.id)
@@ -965,13 +1015,31 @@ def verificar_webhook_meta(
     hub_verify_token: str = Query(default="", alias="hub.verify_token"),
     hub_challenge: str = Query(default="", alias="hub.challenge"),
 ):
-    if hub_mode == "subscribe" and hub_verify_token == WEBHOOK_VERIFY_TOKEN:
+    if (
+        WEBHOOK_VERIFY_TOKEN
+        and hub_mode == "subscribe"
+        and hmac.compare_digest(hub_verify_token, WEBHOOK_VERIFY_TOKEN)
+    ):
         return PlainTextResponse(content=hub_challenge)
     raise HTTPException(status_code=403, detail="Token de verificação inválido.")
 
 
 @app.post("/webhook/whatsapp")
-async def receber_webhook_meta(payload: dict, background_tasks: BackgroundTasks):
+async def receber_webhook_meta(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    x_hub_signature_256: str = Header(default="", alias="X-Hub-Signature-256"),
+):
+    corpo_bruto = await request.body()
+    if not META_APP_SECRET or not x_hub_signature_256.startswith("sha256="):
+        raise HTTPException(status_code=401, detail="Assinatura Meta inválida ou não configurada.")
+    esperada = "sha256=" + hmac.new(META_APP_SECRET.encode("utf-8"), corpo_bruto, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(esperada, x_hub_signature_256.strip()):
+        raise HTTPException(status_code=401, detail="Assinatura Meta inválida.")
+    try:
+        payload = json.loads(corpo_bruto.decode("utf-8"))
+    except Exception:
+        raise HTTPException(status_code=400, detail="Payload JSON inválido.")
     try:
         entrada = payload.get("entry", [{}])[0]
         mudanca = entrada.get("changes", [{}])[0].get("value", {})
@@ -998,7 +1066,7 @@ async def receber_webhook_evolution(
     token: str = Query(default=""),
     db: Session = Depends(get_db),
 ):
-    if WEBHOOK_SECRET_TOKEN and token != WEBHOOK_SECRET_TOKEN:
+    if not WEBHOOK_SECRET_TOKEN or not hmac.compare_digest(token, WEBHOOK_SECRET_TOKEN):
         raise HTTPException(status_code=403, detail="Token do webhook inválido.")
 
     try:

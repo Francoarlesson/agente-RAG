@@ -7,10 +7,10 @@ services:
       - "127.0.0.1:8080:8080"
     environment:
       - SERVER_URL=http://localhost:8080
-      - AUTHENTICATION_API_KEY=${EVOLUTION_API_KEY:-agente-rag-chave-2026}
+      - AUTHENTICATION_API_KEY=${EVOLUTION_API_KEY:?Defina EVOLUTION_API_KEY no .env}
       - DATABASE_ENABLED=true
       - DATABASE_PROVIDER=postgresql
-      - DATABASE_CONNECTION_URI=postgresql://${POSTGRES_USER:-evolution}:${POSTGRES_PASSWORD:-evolution123}@postgres:5432/${POSTGRES_DB:-evolution}?schema=public
+      - DATABASE_CONNECTION_URI=postgresql://${POSTGRES_USER:-evolution}:${POSTGRES_PASSWORD:?Defina POSTGRES_PASSWORD no .env}@postgres:5432/${POSTGRES_DB:-evolution}?schema=public
       - DATABASE_CONNECTION_CLIENT_NAME=evolution_exchange
       - CACHE_REDIS_ENABLED=true
       - CACHE_REDIS_URI=redis://redis:6379/1
@@ -36,7 +36,7 @@ services:
       - "127.0.0.1:5432:5432"
     environment:
       - POSTGRES_USER=${POSTGRES_USER:-evolution}
-      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-evolution123}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?Defina POSTGRES_PASSWORD no .env}
       - POSTGRES_DB=${POSTGRES_DB:-evolution}
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
@@ -78,7 +78,7 @@ services:
       - .env
     environment:
       - EVOLUTION_URL=http://evolution-api:8080
-      - DATABASE_URL=postgresql://${POSTGRES_USER:-evolution}:${POSTGRES_PASSWORD:-evolution123}@postgres:5432/${SAAS_DB:-agente_saas}
+      - DATABASE_URL=postgresql://${POSTGRES_USER:-evolution}:${POSTGRES_PASSWORD:?Defina POSTGRES_PASSWORD no .env}@postgres:5432/${SAAS_DB:-agente_saas}
       - REDIS_URL=redis://redis:6379/2
     volumes:
       - ./base:/app/base
@@ -97,14 +97,8 @@ services:
       - agente_api
     ports:
       - "127.0.0.1:8501:8501"
-    env_file:
-      - .env
     environment:
       - API_URL=http://agente_api:8000
-    volumes:
-      - ./base:/app/base
-      - ./db:/app/db
-      - ./dados:/app/dados
     command: streamlit run app.py --server.address 0.0.0.0 --server.port 8501 --server.headless true
     networks:
       - rede_agente

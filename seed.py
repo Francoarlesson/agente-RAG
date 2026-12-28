@@ -85,10 +85,12 @@ def inicializar_banco() -> None:
             print(f"3. Empresa já existe: [{empresa.id}] {empresa.nome}")
 
         email_admin = os.getenv("SUPERADMIN_EMAIL", "admin@ermelinda.com").strip().lower()
-        senha_admin = os.getenv("ADMIN_SENHA", "admin123").strip()
+        senha_admin = os.getenv("ADMIN_SENHA", "").strip()
 
         admin = db.query(Usuario).filter(Usuario.email == email_admin).first()
         if not admin:
+            if len(senha_admin) < 12 or senha_admin == "admin123":
+                raise RuntimeError("Defina ADMIN_SENHA forte (>= 12 caracteres) no .env antes de rodar seed.py.")
             admin = Usuario(
                 empresa_id=None,
                 nome="Administrador Geral",

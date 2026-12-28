@@ -13,7 +13,9 @@ from models import Empresa, Usuario
 
 load_dotenv()
 
-JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", "dev-troque-esta-chave-no-env")
+JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", "").strip()
+if len(JWT_SECRET_KEY) < 32 or JWT_SECRET_KEY == "dev-troque-esta-chave-no-env":
+    raise RuntimeError("JWT_SECRET_KEY deve estar definida no .env com pelo menos 32 caracteres.")
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRES_HOURS = int(os.getenv("JWT_EXPIRES_HOURS", "24"))
 
